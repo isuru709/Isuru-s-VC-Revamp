@@ -1,0 +1,461 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Isuru.VC.Desktop.MainWindow"
+        Title="Isuru's VC · Media Studio"
+        Width="1200" Height="820"
+        MinWidth="820" MinHeight="620"
+        WindowStartupLocation="CenterScreen">
+  <Window.KeyBindings>
+    <KeyBinding Gesture="Ctrl+T" Command="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=DataContext.RefreshToolsCommand}" />
+  </Window.KeyBindings>
+
+  <Grid RowDefinitions="Auto,*,Auto" Margin="18" RowSpacing="12">
+    <!-- Top Header Banner (Theme-aware in both Dark and Light modes) -->
+    <Border Background="{DynamicResource HeaderBackgroundBrush}"
+            BorderBrush="{DynamicResource HeaderBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="13"
+            Padding="20,14">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <StackPanel Spacing="2" VerticalAlignment="Center">
+          <TextBlock Text="ISURU / MEDIA STUDIO"
+                     Foreground="{DynamicResource HeaderAccentBrush}"
+                     FontSize="11.5"
+                     FontWeight="Bold"
+                     LetterSpacing="1" />
+          <TextBlock Text="Isuru's VC"
+                     FontSize="26"
+                     FontWeight="Bold"
+                     Foreground="{DynamicResource HeaderTitleBrush}" />
+          <TextBlock Text="Convert · compress · download · play"
+                     FontSize="12.5"
+                     Foreground="{DynamicResource HeaderSubtitleBrush}" />
+        </StackPanel>
+
+        <WrapPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <Button Classes="header"
+                  Content="{Binding ThemeToggleLabel}"
+                  Click="Theme_Click"
+                  ToolTip.Tip="Switch between Dark and Light themes (Ctrl+Shift+T)" />
+          <Button Classes="header"
+                  Content="Check tools"
+                  Command="{Binding RefreshToolsCommand}"
+                  ToolTip.Tip="Detect FFmpeg, FFprobe, yt-dlp, mpv, Deno, and encoders" />
+          <Button Classes="header"
+                  Content="Website"
+                  Click="Website_Click"
+                  ToolTip.Tip="Open https://isuruhub.site" />
+        </WrapPanel>
+      </Grid>
+    </Border>
+
+    <!-- Main Workspace Tabs -->
+    <TabControl x:Name="MainTabs" Grid.Row="1">
+      <!-- TAB 01: CONVERT -->
+      <TabItem Header="01  Convert">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <Grid ColumnDefinitions="1.15*,1*" ColumnSpacing="14" Margin="0,12,8,6">
+            <!-- Left Column: Queue + Output Location -->
+            <StackPanel Grid.Column="0" Spacing="12">
+              <Border Classes="card">
+                <StackPanel Spacing="10">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <StackPanel Spacing="2">
+                      <TextBlock Classes="h2" Text="Source files" />
+                      <TextBlock Classes="muted" Text="{Binding QueueSummary}" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="primary"
+                            Content="+ Add files"
+                            Click="AddFiles_Click"
+                            IsEnabled="{Binding ConversionIdle}"
+                            ToolTip.Tip="Browse for one or more media files (Ctrl+O)" />
+                  </Grid>
+
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsEnabled="{Binding ConversionIdle}">
+                    <TextBox x:Name="ManualPath"
+                             Watermark="Or paste a local file path and press Enter"
+                             KeyDown="ManualPath_KeyDown" />
+                    <Button Grid.Column="1" Content="Add path" Click="AddPath_Click" />
+                  </Grid>
+
+                  <Grid>
+                    <ListBox x:Name="QueueList"
+                             Height="210"
+                             ItemsSource="{Binding Files}"
+                             SelectedItem="{Binding SelectedFile}"
+                             IsEnabled="{Binding ConversionIdle}"
+                             DragDrop.AllowDrop="True"
+                             Background="{DynamicResource SurfaceSubtleBrush}"
+                             BorderBrush="{DynamicResource CardBorderBrush}"
+                             BorderThickness="1"
+                             CornerRadius="8"
+                             KeyDown="QueueList_KeyDown">
+                      <ListBox.ItemTemplate>
+                        <DataTemplate>
+                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" Margin="2,3">
+                            <StackPanel Spacing="1">
+                              <TextBlock Text="{Binding FileName}"
+                                         FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis"
+                                         ToolTip.Tip="{Binding FilePath}" />
+                              <TextBlock Text="{Binding FolderName}"
+                                         Classes="muted"
+                                         FontSize="11.5"
+                                         TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
+                              <TextBlock Text="{Binding Status}"
+                                         FontSize="12"
+                                         FontWeight="SemiBold"
+                                         HorizontalAlignment="Right"
+                                         ToolTip.Tip="{Binding Detail}" />
+                              <TextBlock Text="{Binding Detail}"
+                                         Classes="muted"
+                                         FontSize="11"
+                                         MaxWidth="160"
+                                         TextTrimming="CharacterEllipsis"
+                                         HorizontalAlignment="Right" />
+                            </StackPanel>
+                          </Grid>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <TextBlock Text="Drag and drop video or audio files here, or click &quot;+ Add files&quot;"
+                               Classes="muted"
+                               IsVisible="{Binding IsQueueEmpty}"
+                               IsHitTestVisible="False"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextAlignment="Center"
+                               Margin="16" />
+                  </Grid>
+
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                    <Button Content="Move up" Command="{Binding MoveUpCommand}" IsEnabled="{Binding CanMoveUp}" />
+                    <Button Content="Move down" Command="{Binding MoveDownCommand}" IsEnabled="{Binding CanMoveDown}" />
+                    <Button Content="Remove" Command="{Binding RemoveCommand}" IsEnabled="{Binding HasSelectedFile}" />
+                    <Button Content="Clear queue" Command="{Binding ClearCommand}" IsEnabled="{Binding CanClearQueue}" />
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
+              <Border Classes="card">
+                <StackPanel Spacing="10">
+                  <TextBlock Classes="h2" Text="Output destination" />
+                  <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                    <TextBox Watermark="Default: source folder / converted"
+                             Text="{Binding OutputFolder}"
+                             IsEnabled="{Binding ConversionIdle}" />
+                    <Button Grid.Column="1" Content="Choose folder" Click="OutputFolder_Click" IsEnabled="{Binding ConversionIdle}" />
+                    <Button Grid.Column="2" Content="Open" Command="{Binding OpenConversionFolderCommand}" ToolTip.Tip="Open output folder in file manager" />
+                  </Grid>
+                  <TextBox Watermark="Optional custom filename (single source file only)"
+                           Text="{Binding CustomName}"
+                           IsEnabled="{Binding CanUseCustomName}" />
+                  <TextBlock Classes="muted"
+                             Text="Existing files are never overwritten; collisions automatically append (2), (3), etc." />
+                </StackPanel>
+              </Border>
+            </StackPanel>
+
+            <!-- Right Column: Encoding Settings + Progress & Actions -->
+            <StackPanel Grid.Column="1" Spacing="12">
+              <Border Classes="card">
+                <StackPanel Spacing="10" IsEnabled="{Binding ConversionIdle}">
+                  <TextBlock Classes="h2" Text="Encoding settings" />
+
+                  <Grid ColumnDefinitions="*,1.5*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+                    <TextBlock Classes="label" Text="Format" />
+                    <TextBlock Grid.Column="1" Classes="label" Text="Encoder" />
+                    <ComboBox Grid.Row="1" ItemsSource="{Binding Formats}" SelectedItem="{Binding Format}" HorizontalAlignment="Stretch" />
+                    <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Encoders}" SelectedItem="{Binding Encoder}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" />
+                  </Grid>
+
+                  <!-- Inline compatibility warning banner -->
+                  <Border Classes="warning" IsVisible="{Binding HasCompatibilityWarning}">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                      <TextBlock Text="{Binding CompatibilityWarning}"
+                                 Foreground="{DynamicResource WarningFgBrush}"
+                                 TextWrapping="Wrap"
+                                 VerticalAlignment="Center"
+                                 FontSize="12.5" />
+                      <Button Grid.Column="1"
+                              Content="Auto-fix"
+                              Command="{Binding FixCompatibilityCommand}"
+                              VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+
+                  <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+                    <TextBlock Classes="label" Text="Resolution" />
+                    <TextBlock Grid.Column="1" Classes="label" Text="Encoding profile" />
+                    <ComboBox Grid.Row="1" ItemsSource="{Binding Resolutions}" SelectedItem="{Binding Resolution}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" />
+                    <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" HorizontalAlignment="Stretch" />
+                  </Grid>
+
+                  <TextBlock Classes="muted" Text="{Binding ModeSummary}" />
+
+                  <StackPanel Spacing="4" IsEnabled="{Binding IsVideo}">
+                    <CheckBox Content="Preserve aspect ratio (pad if needed)" IsChecked="{Binding PreserveAspect}" />
+                    <CheckBox Content="{Binding TenBitHint}"
+                              IsChecked="{Binding HighBitDepth}"
+                              IsEnabled="{Binding CanToggle10Bit}" />
+                  </StackPanel>
+
+                  <StackPanel Spacing="4" IsEnabled="{Binding IsVideo}">
+                    <TextBlock Classes="label" Text="Optional SRT subtitle (burn-in)" />
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                      <TextBox Watermark="No subtitle file selected" Text="{Binding Subtitle}" />
+                      <Button Grid.Column="1" Content="Browse SRT" Click="Subtitle_Click" />
+                      <Button Grid.Column="2" Content="Clear" Command="{Binding ClearSubtitleCommand}" />
+                    </Grid>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+
+              <Border Classes="card">
+                <StackPanel Spacing="10">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="h2" Text="Conversion progress" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding ConversionPercentText}"
+                               FontWeight="Bold"
+                               FontSize="15"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                  <TextBlock Text="{Binding ConversionStatus}" TextWrapping="Wrap" />
+                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding ConversionProgress}" Height="10" />
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                    <Button Classes="primary"
+                            Content="Start conversion"
+                            Command="{Binding ConvertCommand}"
+                            IsEnabled="{Binding CanStartConversion}" />
+                    <Button Content="{Binding PauseLabel}"
+                            Command="{Binding PauseCommand}"
+                            IsEnabled="{Binding IsConverting}" />
+                    <Button Classes="danger"
+                            Content="Stop"
+                            Command="{Binding StopConversionCommand}"
+                            IsEnabled="{Binding IsConverting}" />
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </Grid>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- TAB 02: DOWNLOAD -->
+      <TabItem Header="02  Download">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="12" Margin="0,12,8,6">
+            <Border Classes="card">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Classes="h2" Text="Online media downloader" />
+                  <TextBlock Classes="muted" Text="Download media you own or are authorized to save using yt-dlp + FFmpeg." />
+                </StackPanel>
+
+                <StackPanel Spacing="10" IsEnabled="{Binding DownloadEditable}">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBox Text="{Binding Url}" Watermark="https://…" />
+                    <Button Grid.Column="1" Content="Paste" Click="PasteUrl_Click" />
+                  </Grid>
+
+                  <Grid ColumnDefinitions="*,*,Auto" ColumnSpacing="12">
+                    <StackPanel Spacing="4">
+                      <TextBlock Classes="label" Text="Download type" />
+                      <ComboBox ItemsSource="{Binding DownloadTypes}" SelectedItem="{Binding DownloadType}" HorizontalAlignment="Stretch" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Spacing="4">
+                      <TextBlock Classes="label" Text="Video quality" />
+                      <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding Quality}" IsEnabled="{Binding VideoDownload}" HorizontalAlignment="Stretch" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Spacing="4" MinWidth="150">
+                      <TextBlock Classes="label" Text="Fragments (1–16)" />
+                      <NumericUpDown Minimum="1" Maximum="16" Value="{Binding Fragments}" Increment="1" FormatString="0" />
+                    </StackPanel>
+                  </Grid>
+
+                  <CheckBox Content="Download entire playlist (--yes-playlist)" IsChecked="{Binding Playlist}" />
+
+                  <StackPanel Spacing="4">
+                    <TextBlock Classes="label" Text="Download folder" />
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                      <TextBox Text="{Binding DownloadFolder}" Watermark="Download destination" />
+                      <Button Grid.Column="1" Content="Choose folder" Click="DownloadFolder_Click" />
+                      <Button Grid.Column="2" Content="Open" Command="{Binding OpenDownloadFolderCommand}" />
+                    </Grid>
+                  </StackPanel>
+                </StackPanel>
+
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="{Binding DownloadStatus}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Text="{Binding DownloadPercentText}" FontWeight="Bold" FontSize="15" VerticalAlignment="Center" Margin="10,0,0,0" />
+                </Grid>
+                <ProgressBar Minimum="0" Maximum="100" Value="{Binding DownloadProgress}" Height="10" />
+
+                <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                  <Button Classes="primary" Content="{Binding DownloadLabel}" Command="{Binding DownloadCommand}" IsEnabled="{Binding DownloadIdle}" />
+                  <Button Content="Play URL" Command="{Binding PlayUrlCommand}" />
+                  <Button Content="Pause (keep partial)" Command="{Binding PauseDownloadCommand}" IsEnabled="{Binding IsDownloading}" />
+                  <Button Classes="danger" Content="Stop" Command="{Binding StopDownloadCommand}" IsEnabled="{Binding CanStopDownload}" />
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+
+            <Border Classes="card">
+              <StackPanel Spacing="8">
+                <TextBlock Classes="h2" Text="Optional authentication (cookies)" />
+                <TextBlock Classes="muted" Text="Use your own Netscape cookies.txt locally when required for your authorized account. Shared with the Player tab for URLs only, never saved to settings, and masked in logs." />
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsEnabled="{Binding DownloadEditable}">
+                  <TextBox Text="{Binding Cookies}" Watermark="No cookies file selected" />
+                  <Button Grid.Column="1" Content="Choose cookies.txt" Click="Cookies_Click" />
+                  <Button Grid.Column="2" Content="Clear" Command="{Binding ClearCookiesCommand}" />
+                </Grid>
+                <TextBlock Classes="muted" Text="{Binding CookiesBadgeText}" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- TAB 03: PLAYER -->
+      <TabItem Header="03  Player">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="12" Margin="0,12,8,6" MaxWidth="820" HorizontalAlignment="Left">
+            <Border Classes="card">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Classes="h2" Text="Local and online playback" />
+                  <TextBlock Classes="muted" Text="Launches lightweight mpv in its own window with subtitles enabled (--sid=1). Supports local media files and yt-dlp-compatible URLs." />
+                </StackPanel>
+
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                  <TextBox Text="{Binding PlayerInput}" Watermark="Select a local media file or paste an HTTP/HTTPS URL" />
+                  <Button Grid.Column="1" Content="Browse" Click="PlayerFile_Click" />
+                  <Button Grid.Column="2" Content="Paste" Click="PastePlayer_Click" />
+                </Grid>
+
+                <CheckBox Content="Start fullscreen (--fullscreen)" IsChecked="{Binding Fullscreen}" />
+                <TextBlock Classes="muted" Text="{Binding CookiesBadgeText}" />
+
+                <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                  <Button Classes="primary" Content="Play media" Command="{Binding PlayCommand}" />
+                  <Button Classes="danger" Content="Close player" Command="{Binding StopPlayerCommand}" />
+                </WrapPanel>
+
+                <Border Classes="subtle">
+                  <TextBlock Text="{Binding PlayerStatus}" TextWrapping="Wrap" />
+                </Border>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- TAB 04: TOOLS & ACTIVITY -->
+      <TabItem Header="04  Tools &amp; activity">
+        <Grid RowDefinitions="Auto,Auto,*" Margin="0,12,8,6" RowSpacing="12">
+          <Border Classes="card">
+            <StackPanel Spacing="10">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Classes="h2" Text="Dependency health &amp; diagnostics" />
+                <CheckBox Grid.Column="1" Content="Desktop notifications" IsChecked="{Binding DesktopNotifications}" />
+              </Grid>
+
+              <ItemsControl ItemsSource="{Binding ToolChecks}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border Classes="subtle" Padding="10,6" ToolTip.Tip="{Binding Detail}">
+                      <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                        <TextBlock Text="FOUND" IsVisible="{Binding Found}" Foreground="{DynamicResource BadgeFoundFgBrush}" FontWeight="Bold" FontSize="11.5" VerticalAlignment="Center" />
+                        <TextBlock Text="MISSING" IsVisible="{Binding !Found}" Foreground="{DynamicResource BadgeMissingFgBrush}" FontWeight="Bold" FontSize="11.5" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <TextBlock Text="{Binding ToolsStatus}" Classes="muted" />
+
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                <Button Content="Refresh / detect encoders" Command="{Binding RefreshToolsCommand}" />
+                <Button Content="Test selected encoder" Command="{Binding TestEncoderCommand}" />
+                <Button Content="Update yt-dlp" Command="{Binding UpdateCommand}" IsEnabled="{Binding DownloadEditable}" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBlock Classes="h2" Text="Activity log" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+              <Button Content="Copy log" Click="CopyLog_Click" />
+              <Button Content="Clear log" Command="{Binding ClearLogCommand}" />
+            </StackPanel>
+          </Grid>
+
+          <TextBox Grid.Row="2"
+                   Text="{Binding Log}"
+                   IsReadOnly="True"
+                   AcceptsReturn="True"
+                   TextWrapping="Wrap"
+                   FontFamily="monospace"
+                   FontSize="12.5"
+                   VerticalContentAlignment="Top" />
+        </Grid>
+      </TabItem>
+
+      <!-- TAB 05: HELP & GUIDE -->
+      <TabItem Header="05  Help">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="12" Margin="0,12,8,6">
+            <Border Classes="card">
+              <StackPanel Spacing="8">
+                <TextBlock Classes="h2" Text="Quick guide &amp; encoder reference" />
+                <TextBlock Classes="muted" Text="• Software encoders (libx264, libx265, libvpx-vp9, libsvtav1, libaom-av1, libxvid, libvvenc) work on any CPU without GPU driver requirements." />
+                <TextBlock Classes="muted" Text="• GPU encoders (NVIDIA NVENC, AMD AMF, Intel QSV, and verified Linux VAAPI) require compatible GPU hardware and drivers. Each job probes your selected encoder before starting and never silently degrades to another encoder." />
+                <TextBlock Classes="muted" Text="• Profiles: Compress (96 kbps audio, smaller files) · Fast (128 kbps audio, quicker encode) · Quality (256 kbps audio, higher detail)." />
+                <TextBlock Classes="muted" Text="• Output safety: existing files and inputs are never overwritten; each file encodes to a temporary file on the same drive and moves cleanly on success." />
+                <TextBlock Classes="muted" Text="• Keyboard shortcuts: Ctrl+O add files · Delete remove selected file · Enter in path box adds file · Ctrl+Shift+T toggle Dark/Light theme." />
+                <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" Margin="0,6,0,0">
+                  <Button Classes="primary" Content="Visit isuruhub.site" Click="Website_Click" />
+                  <Button Content="Open README.md" Click="OpenReadme_Click" />
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+
+    <!-- Bottom Status Bar (Theme-aware) -->
+    <Border Grid.Row="2"
+            Background="{DynamicResource StatusBarBgBrush}"
+            BorderBrush="{DynamicResource StatusBarBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="8"
+            Padding="14,8">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+        <TextBlock Text="{Binding Status}"
+                   Foreground="{DynamicResource StatusBarFgBrush}"
+                   TextWrapping="Wrap"
+                   VerticalAlignment="Center" />
+        <TextBlock Grid.Column="1"
+                   Text="{Binding PlatformBadge}"
+                   Foreground="{DynamicResource StatusBarBadgeBrush}"
+                   FontSize="11.5"
+                   FontWeight="Bold"
+                   VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

@@ -1,0 +1,267 @@
+using System.Text;
+
+namespace Isuru.VC.Core;
+
+public enum Mode { Compress, Quality, Fast }
+
+public sealed record Encoder(string Label, string Id, string Family)
+{
+    public override string ToString() => Label;
+}
+
+public sealed record Resolution(string Label, int Width, int Height)
+{
+    public override string ToString() => Label;
+}
+
+public sealed record ConversionOptions(
+    string Format,
+    Encoder Encoder,
+    Mode Mode,
+    Resolution Resolution,
+    string? Subtitle,
+    bool PreserveAspect = true,
+    bool HighBitDepth = false,
+    string? VaapiDevice = null);
+
+public static class EncodingPlan
+{
+    // All 16 original encoders from Isuru-s-VC MainWindow.xaml.vb lines 238-255.
+    public static readonly Encoder[] Encoders =
+    [
+        new("Software • Xvid/MPEG-4", "libxvid", "cpu"),
+        new("Software • H.264", "libx264", "cpu"),
+        new("Software • HEVC", "libx265", "cpu"),
+        new("Software • VP9", "libvpx-vp9", "cpu"),
+        new("Software • AV1 (AOM)", "libaom-av1", "cpu"),
+        new("Software • AV1 (SVT)", "libsvtav1", "cpu"),
+        new("Software • VVC", "libvvenc", "cpu"),
+        new("NVIDIA • H.264", "h264_nvenc", "nvenc"),
+        new("NVIDIA • HEVC", "hevc_nvenc", "nvenc"),
+        new("NVIDIA • AV1", "av1_nvenc", "nvenc"),
+        new("AMD • H.264", "h264_amf", "amf"),
+        new("AMD • HEVC", "hevc_amf", "amf"),
+        new("AMD • AV1", "av1_amf", "amf"),
+        new("Intel • H.264", "h264_qsv", "qsv"),
+        new("Intel • HEVC", "hevc_qsv", "qsv"),
+        new("Intel • AV1", "av1_qsv", "qsv")
+    ];
+
+    // Optional Linux VAAPI encoders; only surfaced when verified on an actual /dev/dri/renderD* node.
+    public static readonly Encoder[] VaapiEncoders =
+    [
+        new("Linux VAAPI • H.264", "h264_vaapi", "vaapi"),
+        new("Linux VAAPI • HEVC", "hevc_vaapi", "vaapi"),
+        new("Linux VAAPI • AV1", "av1_vaapi", "vaapi")
+    ];
+
+    public static readonly Encoder[] AllEncoders = [..Encoders, ..VaapiEncoders];
+
+    // All 13 original resolution presets from Isuru-s-VC MainWindow.xaml.vb lines 277-291.
+    public static readonly Resolution[] Resolutions =
+    [
+        new("Same as input", 0, 0),
+        new("4K UHD • 2160p", 3840, 2160),
+        new("QHD • 1440p", 2560, 1440),
+        new("Full HD • 1080p", 1920, 1080),
+        new("HD+ • 900p", 1600, 900),
+        new("WXGA+ • 768p", 1366, 768),
+        new("HD • 720p", 1280, 720),
+        new("WSVGA • 576p", 1024, 576),
+        new("Wide SD • 480p", 854, 480),
+        new("NTSC SD • 480p", 720, 480),
+        new("360p", 640, 360),
+        new("240p", 426, 240),
+        new("144p", 256, 144)
+    ];
+
+    public static readonly string[] Formats = ["mp4", "avi", "mkv", "mov", "flv", "mp3", "webm"];
+
+    public static string AudioBitrate(Mode mode) => mode == Mode.Quality ? "256k" : mode == Mode.Fast ? "128k" : "96k";
+
+    public static bool Supports10Bit(Encoder e) =>
+        e.Id is "libvvenc" or "libx265" or "libsvtav1" or "libaom-av1" or "libvpx-vp9"
+            or "hevc_nvenc" or "av1_nvenc" or "hevc_qsv" or "av1_qsv"
+            or "hevc_amf" or "av1_amf" or "hevc_vaapi" or "av1_vaapi";
+
+    // Original MainWindow.xaml.vb lines 623-782, with verified FFmpeg rate-control and pixel format options.
+    public static string[] Preset(Encoder e, Mode m, bool highBit = false)
+    {
+        var i = m == Mode.Compress ? 0 : m == Mode.Fast ? 1 : 2;
+        string Pick(params string[] x) => x[i];
+        var id = e.Id;
+        var av1 = id.StartsWith("av1_", StringComparison.Ordinal);
+        var h264 = id.StartsWith("h264_", StringComparison.Ordinal);
+
+        if (e.Family == "vaapi")
+        {
+            var qp = av1 ? Pick("30", "28", "23") : h264 ? Pick("26", "27", "21") : Pick("27", "27", "22");
+            return ["-c:v", id, "-rc_mode", "CQP", "-qp", qp];
+        }
+
+        string s = id switch
+        {
+            "libx264" => Pick("-preset slow -crf 24", "-preset veryfast -crf 24", "-preset slower -crf 22"),
+            "libx265" => Pick("-preset slow -crf 25", "-preset fast -crf 25", "-preset slower -crf 23"),
+            "libsvtav1" => Pick("-crf 27 -preset 4", "-crf 26 -preset 9", "-crf 22 -preset 3"),
+            "libaom-av1" => Pick("-crf 28 -b:v 0 -cpu-used 4 -row-mt 1", "-crf 27 -b:v 0 -cpu-used 8 -row-mt 1", "-crf 23 -b:v 0 -cpu-used 3 -row-mt 1"),
+            "libvpx-vp9" => Pick("-crf 27 -b:v 0", "-crf 25 -b:v 0 -cpu-used 8", "-crf 21 -b:v 0 -cpu-used 1"),
+            "libvvenc" => Pick("-qp 27 -preset fast", "-qp 25 -preset faster", "-qp 25 -preset medium"),
+            "libxvid" => Pick("-q:v 3 -bf 1 -g 250", "-q:v 5 -bf 0 -g 240", "-q:v 2 -bf 2 -g 250"),
+            _ when e.Family == "qsv" =>
+                $"-preset {Pick("veryslow", "veryfast", "slower")} -global_quality {(av1 ? Pick("30", "27", "23") : Pick("27", "27", "22"))}",
+            _ when e.Family == "nvenc" =>
+                $"-preset {Pick("p7", "p3", "p7")} -rc vbr -cq {(av1 ? Pick("30", "27", "23") : h264 ? Pick("27", "26", "21") : Pick("27", "26", "22"))} -b:v 0",
+            // FFmpeg hevc_amf does not define -qp_b (only h264_amf does in FFmpeg 6/7/8); omit -qp_b on hevc_amf and av1_amf.
+            _ when e.Family == "amf" =>
+                $"-quality {Pick("quality", "speed", "quality")} -rc cqp -qp_i {(av1 ? Pick("28", "28", "25") : h264 ? Pick("26", "27", "22") : Pick("27", "27", "22"))} -qp_p {(av1 ? Pick("29", "29", "26") : h264 ? Pick("26", "28", "22") : Pick("28", "28", "24"))}"
+                + (h264 ? $" -qp_b {Pick("28", "29", "23")}" : ""),
+            _ => throw new ArgumentException($"Unknown encoder: {id}")
+        };
+
+        // Never infer 10-bit support from decoder APIs; opt in, and probe actual encoder.
+        var pix = e.Family == "qsv"
+            ? (highBit && !h264 ? "p010le" : "nv12")
+            : e.Family != "cpu"
+                ? (highBit && !h264 ? "p010le" : "yuv420p")
+                : id == "libvvenc" || (highBit && id is "libx265" or "libsvtav1" or "libaom-av1" or "libvpx-vp9")
+                    ? "yuv420p10le"
+                    : "yuv420p";
+
+        return ["-c:v", id, ..s.Split(' ', StringSplitOptions.RemoveEmptyEntries), "-pix_fmt", pix];
+    }
+
+    public static bool Compatible(string format, Encoder e) => format switch
+    {
+        "mp3" => true,
+        "webm" => e.Id is "libvpx-vp9" or "libaom-av1" or "libsvtav1" or "av1_nvenc" or "av1_qsv" or "av1_amf" or "av1_vaapi",
+        "avi" => e.Id == "libxvid" || e.Id.Contains("264", StringComparison.Ordinal),
+        "flv" => e.Id.Contains("264", StringComparison.Ordinal),
+        "mov" => e.Id.Contains("264", StringComparison.Ordinal) || e.Id.Contains("265", StringComparison.Ordinal) || e.Id.Contains("hevc", StringComparison.Ordinal) || e.Id == "libxvid",
+        "mp4" => true,
+        "mkv" => e.Id != "libvvenc",
+        _ => false
+    };
+
+    public static string? CompatibilityHint(string format, Encoder? e)
+    {
+        if (e == null || format == "mp3" || Compatible(format, e)) return null;
+        return format switch
+        {
+            "webm" => "WebM requires VP9 or AV1. Switch format to MP4/MKV or pick VP9/AV1.",
+            "avi" => "AVI supports Xvid/MPEG-4 or H.264. Switch format to MP4/MKV or pick H.264/Xvid.",
+            "flv" => "FLV requires H.264. Switch format to MP4/MKV or pick an H.264 encoder.",
+            "mov" => "MOV supports H.264, HEVC, or Xvid. Switch format to MP4/MKV or pick H.264/HEVC.",
+            "mkv" => "VVC (libvvenc) is not supported in MKV here. Use MP4 format.",
+            _ => "Selected encoder and container are not compatible. Try MP4/MKV or H.264."
+        };
+    }
+
+    public static string VaapiUploadFormat(Encoder e, bool highBit) =>
+        highBit && !e.Id.StartsWith("h264_", StringComparison.Ordinal) ? "p010le" : "nv12";
+
+    public static string[] Build(string input, string output, ConversionOptions o, bool hasSubtitle = false)
+    {
+        if (!Formats.Contains(o.Format) || !Compatible(o.Format, o.Encoder))
+            throw new ArgumentException(CompatibilityHint(o.Format, o.Encoder) ?? "Encoder and container are not compatible. Try MKV or H.264.");
+
+        List<string> a = ["-hide_banner", "-nostdin", "-n"];
+
+        if (o.Format != "mp3" && o.Encoder.Family == "vaapi")
+        {
+            if (string.IsNullOrWhiteSpace(o.VaapiDevice))
+                throw new InvalidOperationException("No tested VAAPI device path was supplied for Linux VAAPI encoding.");
+            a.AddRange(["-vaapi_device", o.VaapiDevice]);
+        }
+
+        a.AddRange(["-i", input]);
+
+        if (o.Format == "mp3")
+        {
+            a.AddRange(["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", AudioBitrate(o.Mode)]);
+        }
+        else
+        {
+            a.AddRange(["-map", "0:v:0", "-map", "0:a:0?"]);
+            List<string> filters = [];
+            if (o.Resolution.Width > 0)
+            {
+                var w = o.Resolution.Width;
+                var h = o.Resolution.Height;
+                filters.Add(o.PreserveAspect
+                    ? $"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+                    : $"scale={w}:{h}");
+            }
+            else
+            {
+                filters.Add("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+            }
+
+            // Subtitle is copied and normalized to UTF-8 in the private per-job working directory.
+            if (hasSubtitle)
+                filters.Add("subtitles=subtitle.srt:charenc=UTF-8:force_style='FontName=Arial,FontSize=20,PrimaryColour=&H00FFFF00,OutlineColour=&H00000000,BorderStyle=1,Outline=1,Shadow=0'");
+
+            if (o.Encoder.Family == "vaapi")
+                filters.Add($"format={VaapiUploadFormat(o.Encoder, o.HighBitDepth)},hwupload");
+
+            a.AddRange(["-vf", string.Join(',', filters)]);
+            a.AddRange(Preset(o.Encoder, o.Mode, o.HighBitDepth));
+            a.AddRange([
+                "-c:a", o.Format == "webm" ? "libopus" : o.Format == "avi" ? "libmp3lame" : "aac",
+                "-b:a", AudioBitrate(o.Mode)
+            ]);
+            if (o.Format is "mp4" or "mov")
+                a.AddRange(["-movflags", "+faststart"]);
+        }
+
+        a.AddRange(["-progress", "pipe:1", "-nostats", output]);
+        return a.ToArray();
+    }
+
+    // Normalize SRT to UTF-8 without BOM so libass charenc=UTF-8 handles UTF-8+BOM and UTF-16 SRT files cleanly.
+    public static void PrepareSubtitleFile(string sourceSrt, string destinationSrt)
+    {
+        var bytes = File.ReadAllBytes(sourceSrt);
+        string text;
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            text = Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        else if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            text = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        else if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            text = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        else
+            text = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false).GetString(bytes);
+
+        File.WriteAllText(destinationSrt, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+
+    public static string SafeOutput(string input, string folder, string format, string? customName = null)
+    {
+        if (!Formats.Contains(format)) throw new ArgumentException("Invalid format");
+        string stem;
+        if (string.IsNullOrWhiteSpace(customName))
+        {
+            stem = Path.GetFileNameWithoutExtension(input) + " converted";
+        }
+        else
+        {
+            var trimmed = customName.Trim();
+            if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed is "." or "..")
+                throw new ArgumentException("Invalid output name: path separators are not allowed.");
+            var ext = Path.GetExtension(trimmed).TrimStart('.').ToLowerInvariant();
+            stem = Formats.Contains(ext) ? Path.GetFileNameWithoutExtension(trimmed) : trimmed;
+        }
+
+        if (string.IsNullOrWhiteSpace(stem) || stem is "." or ".." || stem.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("Invalid output name");
+
+        var fullFolder = Path.GetFullPath(folder);
+        var fullInput = Path.GetFullPath(input);
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var p = Path.Combine(fullFolder, stem + "." + format);
+        int n = 2;
+        while (File.Exists(p) || Directory.Exists(p) || string.Equals(fullInput, p, cmp))
+            p = Path.Combine(fullFolder, $"{stem} ({n++}).{format}");
+        return Path.GetFullPath(p);
+    }
+}

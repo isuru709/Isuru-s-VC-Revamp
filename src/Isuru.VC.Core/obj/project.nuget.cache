@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "dgSpecHash": "M9lB4GMGcPQ=",
+  "success": true,
+  "projectFilePath": "/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/Isuru.VC.Core.csproj",
+  "expectedPackageFiles": [
+    "/home/isuru-dananjaya-sampath/.nuget/packages/microsoft.netcore.app.runtime.win-x64/10.0.16/microsoft.netcore.app.runtime.win-x64.10.0.16.nupkg.sha512",
+    "/home/isuru-dananjaya-sampath/.nuget/packages/microsoft.aspnetcore.app.runtime.win-x64/10.0.16/microsoft.aspnetcore.app.runtime.win-x64.10.0.16.nupkg.sha512"
+  ],
+  "logs": []
+}

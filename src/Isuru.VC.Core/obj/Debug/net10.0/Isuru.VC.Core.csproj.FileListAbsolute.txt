@@ -1,0 +1,11 @@
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/bin/Debug/net10.0/Isuru.VC.Core.deps.json
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/bin/Debug/net10.0/Isuru.VC.Core.dll
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/bin/Debug/net10.0/Isuru.VC.Core.pdb
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.GeneratedMSBuildEditorConfig.editorconfig
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.AssemblyInfoInputs.cache
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.AssemblyInfo.cs
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.csproj.CoreCompileInputs.cache
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.dll
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/refint/Isuru.VC.Core.dll
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/Isuru.VC.Core.pdb
+/home/isuru-dananjaya-sampath/Desktop/Isuru-VC-Development/Isurus-VC-Next/src/Isuru.VC.Core/obj/Debug/net10.0/ref/Isuru.VC.Core.dll
