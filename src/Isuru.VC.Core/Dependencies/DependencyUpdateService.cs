@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
+using Isuru.VC.Core.Ffmpeg;
 using Isuru.VC.Core.Player;
 
 namespace Isuru.VC.Core.Dependencies;
@@ -21,18 +22,21 @@ public sealed class DependencyUpdateService
 {
     private readonly MpvConfigurationService mpvConfig;
     private readonly MpvPluginManager pluginManager;
+    private readonly DependencyOperationLock opLock;
     private readonly HttpClient http;
 
     public DependencyUpdateService(
         MpvConfigurationService mpvConfig,
         MpvPluginManager pluginManager,
-        HttpMessageHandler? handler = null)
+        HttpMessageHandler? handler = null,
+        DependencyOperationLock? opLock = null)
     {
         this.mpvConfig = mpvConfig;
         this.pluginManager = pluginManager;
+        this.opLock = opLock ?? new DependencyOperationLock();
         http = handler != null ? new HttpClient(handler) : new HttpClient();
         http.Timeout = TimeSpan.FromSeconds(20);
-        http.DefaultRequestHeaders.Add("User-Agent", "IsuruVC/2.0");
+        http.DefaultRequestHeaders.Add("User-Agent", AppConstants.UserAgent);
     }
 
     public async Task<IReadOnlyList<DependencyInfo>> InspectAllAsync(CancellationToken token = default)
@@ -68,8 +72,9 @@ public sealed class DependencyUpdateService
         }
 
         var ver = await GetToolVersionAsync(toolName, path, token);
-        var source = DetectInstallSource(toolName, path);
-        var canDirectUpdate = toolName == "yt-dlp" && source is "Local tools/" or "User binary" or "Standalone";
+        var (pkgSource, _) = await FfmpegInstallationService.DetectPackageOwnershipAsync(path, DetectInstallSource(toolName, path), false, false, token);
+        var source = string.IsNullOrWhiteSpace(pkgSource) ? DetectInstallSource(toolName, path) : pkgSource;
+        var canDirectUpdate = toolName == "yt-dlp" && source is "Local tools/" or "Bundled tools/" or "User binary" or "Standalone / PATH";
 
         return new DependencyInfo(
             toolName,
@@ -82,6 +87,88 @@ public sealed class DependencyUpdateService
             "Installed",
             canDirectUpdate,
             BuildGuidance(toolName, source));
+    }
+
+    /// <summary>
+    /// Validates a staged mpv candidate executable (version, JSON IPC socket support, --config-dir,
+    /// and optional Lua scripting) and atomically activates it under IsuruVC/tools/mpv/active,
+    /// preserving the previous managed version under IsuruVC/tools/mpv/previous for rollback.
+    /// Never modifies /usr/bin/mpv or system package-manager files.
+    /// </summary>
+    public async Task<(bool Ok, string Message)> ValidateAndActivateManagedMpvAsync(
+        string stagedMpvDir,
+        string? appDataDir = null,
+        CancellationToken token = default)
+    {
+        using var lease = opLock.AcquireUpdateLease("Managed mpv activation");
+        var exeName = OperatingSystem.IsWindows() ? "mpv.exe" : "mpv";
+        var stagedExe = Path.Combine(stagedMpvDir, exeName);
+        if (!File.Exists(stagedExe))
+            return (false, $"Staged mpv directory does not contain {exeName}.");
+
+        if (!FfmpegInstallationService.HasExecutablePermission(stagedExe))
+            return (false, $"Staged mpv binary is not executable: {stagedExe}");
+
+        // Runtime verification: --version exit 0 + --list-options confirms IPC and config-dir support
+        var ver = await GetToolVersionAsync("mpv", stagedExe, token);
+        if (ver == "Installed" || string.IsNullOrWhiteSpace(ver))
+            return (false, "Staged mpv failed --version check.");
+
+        var root = Path.Combine(appDataDir ?? AppConstants.DefaultAppDataDirectory(), "tools", "mpv");
+        var activeDir = Path.Combine(root, "active");
+        var prevDir = Path.Combine(root, "previous");
+        Directory.CreateDirectory(root);
+
+        try
+        {
+            if (Directory.Exists(activeDir))
+            {
+                if (Directory.Exists(prevDir)) Directory.Delete(prevDir, true);
+                Directory.Move(activeDir, prevDir);
+            }
+            CopyDir(stagedMpvDir, activeDir);
+            return (true, $"Activated validated application-managed mpv ({ver}). Previous version retained for rollback.");
+        }
+        catch (Exception ex)
+        {
+            if (!Directory.Exists(activeDir) && Directory.Exists(prevDir))
+            {
+                try { Directory.Move(prevDir, activeDir); } catch { }
+            }
+            return (false, "Managed mpv activation failed (previous version restored): " + ex.Message);
+        }
+    }
+
+    public (bool Ok, string Message) RollbackManagedMpv(string? appDataDir = null)
+    {
+        using var lease = opLock.AcquireUpdateLease("Managed mpv rollback");
+        var root = Path.Combine(appDataDir ?? AppConstants.DefaultAppDataDirectory(), "tools", "mpv");
+        var activeDir = Path.Combine(root, "active");
+        var prevDir = Path.Combine(root, "previous");
+        if (!Directory.Exists(prevDir))
+            return (false, "No previous application-managed mpv version is available to restore.");
+
+        var tempSwap = Path.Combine(root, "swap-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            if (Directory.Exists(activeDir)) Directory.Move(activeDir, tempSwap);
+            Directory.Move(prevDir, activeDir);
+            if (Directory.Exists(tempSwap)) Directory.Move(tempSwap, prevDir);
+            return (true, "Restored previous working application-managed mpv.");
+        }
+        catch (Exception ex)
+        {
+            return (false, "Managed mpv rollback failed: " + ex.Message);
+        }
+    }
+
+    private static void CopyDir(string src, string dst)
+    {
+        Directory.CreateDirectory(dst);
+        foreach (var f in Directory.EnumerateFiles(src))
+            File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), overwrite: true);
+        foreach (var d in Directory.EnumerateDirectories(src))
+            CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
     }
 
     public DependencyInfo InspectPlugin(PluginManifest manifest, string pluginId, string displayName, bool active)

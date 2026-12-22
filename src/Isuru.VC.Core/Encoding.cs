@@ -48,7 +48,12 @@ public sealed record ConversionOptions(
     bool PreserveAspect = true,
     bool HighBitDepth = false,
     string? VaapiDevice = null,
-    BurnInStyle? SubtitleStyle = null);
+    BurnInStyle? SubtitleStyle = null,
+    int? BitDepth = null,
+    string? HardwareDeviceId = null)
+{
+    public int ResolvedBitDepth => BitDepth ?? (HighBitDepth ? 10 : 8);
+}
 
 public static class EncodingPlan
 {
@@ -110,9 +115,29 @@ public static class EncodingPlan
             or "hevc_nvenc" or "av1_nvenc" or "hevc_qsv" or "av1_qsv"
             or "hevc_amf" or "av1_amf" or "hevc_vaapi" or "av1_vaapi";
 
-    // Original MainWindow.xaml.vb lines 623-782, with verified FFmpeg rate-control and pixel format options.
-    public static string[] Preset(Encoder e, Mode m, bool highBit = false)
+    // Optional advanced 12-bit support: ONLY libx265 and libaom-av1 (never libsvtav1, which rejects yuv420p12le).
+    public static bool Supports12Bit(Encoder e) =>
+        e.Id is "libx265" or "libaom-av1";
+
+    public static bool IsMandatory10Bit(Encoder e) => e.Id == "libvvenc";
+
+    public static string[] BuildHardwareDeviceProbeArgs(Encoder e, string? hardwareDeviceId)
     {
+        if (string.IsNullOrWhiteSpace(hardwareDeviceId)) return [];
+        // NVENC supports explicit -gpu <index> selection in FFmpeg.
+        if (e.Family == "nvenc" && int.TryParse(hardwareDeviceId, out var gpuIdx) && gpuIdx >= 0)
+            return ["-gpu", gpuIdx.ToString()];
+        return [];
+    }
+
+    public static string[] Preset(Encoder e, Mode m, bool highBit = false)
+        => Preset(e, m, highBit ? 10 : 8);
+
+    // Original MainWindow.xaml.vb lines 623-782, with verified FFmpeg rate-control and pixel format options.
+    public static string[] Preset(Encoder e, Mode m, int bitDepth)
+    {
+        bool highBit = bitDepth >= 10;
+        bool is12Bit = bitDepth >= 12 && Supports12Bit(e);
         var i = m == Mode.Compress ? 0 : m == Mode.Fast ? 1 : 2;
         string Pick(params string[] x) => x[i];
         var id = e.Id;
@@ -145,14 +170,16 @@ public static class EncodingPlan
             _ => throw new ArgumentException($"Unknown encoder: {id}")
         };
 
-        // Never infer 10-bit support from decoder APIs; opt in, and probe actual encoder.
+        // Never infer 10-bit or 12-bit support from decoder APIs; opt in, and probe actual encoder.
         var pix = e.Family == "qsv"
             ? (highBit && !h264 ? "p010le" : "nv12")
             : e.Family != "cpu"
                 ? (highBit && !h264 ? "p010le" : "yuv420p")
-                : id == "libvvenc" || (highBit && id is "libx265" or "libsvtav1" or "libaom-av1" or "libvpx-vp9")
-                    ? "yuv420p10le"
-                    : "yuv420p";
+                : is12Bit
+                    ? "yuv420p12le"
+                    : id == "libvvenc" || (highBit && id is "libx265" or "libsvtav1" or "libaom-av1" or "libvpx-vp9")
+                        ? "yuv420p10le"
+                        : "yuv420p";
 
         return ["-c:v", id, ..s.Split(' ', StringSplitOptions.RemoveEmptyEntries), "-pix_fmt", pix];
     }
@@ -233,10 +260,11 @@ public static class EncodingPlan
             }
 
             if (o.Encoder.Family == "vaapi")
-                filters.Add($"format={VaapiUploadFormat(o.Encoder, o.HighBitDepth)},hwupload");
+                filters.Add($"format={VaapiUploadFormat(o.Encoder, o.ResolvedBitDepth >= 10)},hwupload");
 
             a.AddRange(["-vf", string.Join(',', filters)]);
-            a.AddRange(Preset(o.Encoder, o.Mode, o.HighBitDepth));
+            a.AddRange(Preset(o.Encoder, o.Mode, o.ResolvedBitDepth));
+            a.AddRange(BuildHardwareDeviceProbeArgs(o.Encoder, o.HardwareDeviceId));
             a.AddRange([
                 "-c:a", o.Format == "webm" ? "libopus" : o.Format == "avi" ? "libmp3lame" : "aac",
                 "-b:a", AudioBitrate(o.Mode)

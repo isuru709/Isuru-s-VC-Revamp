@@ -2,26 +2,68 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using Isuru.VC.Core.Ffmpeg;
 
 namespace Isuru.VC.Core;
 
 public static class Tools
 {
+    private static readonly object ActiveInstallGate = new();
+    private static FfmpegInstallation? activeFfmpeg;
+
+    public static void SetActiveFfmpegInstallation(FfmpegInstallation? installation)
+    {
+        lock (ActiveInstallGate) activeFfmpeg = installation is { IsValidPair: true } ? installation : null;
+    }
+
+    public static FfmpegInstallation? GetActiveFfmpegInstallation()
+    {
+        lock (ActiveInstallGate)
+        {
+            if (activeFfmpeg != null && (!File.Exists(activeFfmpeg.FfmpegPath) || !File.Exists(activeFfmpeg.FfprobePath)))
+                activeFfmpeg = null;
+            return activeFfmpeg;
+        }
+    }
+
     public static string? Find(string name)
     {
+        // Unified FFmpeg + FFprobe resolution: always honor the validated active paired installation first.
+        if (name.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            var pinned = GetActiveFfmpegInstallation();
+            if (pinned != null && File.Exists(pinned.FfmpegPath))
+                return pinned.FfmpegPath;
+        }
+        else if (name.Equals("ffprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var pinned = GetActiveFfmpegInstallation();
+            if (pinned != null && File.Exists(pinned.FfprobePath))
+                return pinned.FfprobePath;
+        }
+
         var exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+
+        // Managed mpv installation directory (if installed via app manager)
+        var managedMpvDir = Path.Combine(AppConstants.DefaultAppDataDirectory(), "tools", "mpv", "active");
+
+        // Never search untrusted Environment.CurrentDirectory directly!
+        var pathDirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Where(d => !string.IsNullOrWhiteSpace(d) && d.Trim() != "." && !string.Equals(d.Trim(), Environment.CurrentDirectory, StringComparison.OrdinalIgnoreCase));
+
         var searchDirs = new[]
         {
+            name.Equals("mpv", StringComparison.OrdinalIgnoreCase) ? managedMpvDir : "",
             Path.Combine(AppContext.BaseDirectory, "tools"),
             AppContext.BaseDirectory,
-            Path.Combine(Environment.CurrentDirectory, "tools"),
             Path.Combine(home, ".local", "bin"),
             Path.Combine(home, ".deno", "bin"),
             Path.Combine(pf, "MPV Player"),
             Path.Combine(pf, "mpv")
-        }.Concat((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator));
+        }.Concat(pathDirs);
 
         foreach (var dir in searchDirs)
         {
@@ -29,7 +71,8 @@ public static class Tools
             try
             {
                 var p = Path.Combine(dir.Trim('"'), exe);
-                if (File.Exists(p)) return Path.GetFullPath(p);
+                if (File.Exists(p) && FfmpegInstallationService.HasExecutablePermission(p))
+                    return Path.GetFullPath(p);
             }
             catch (ArgumentException) { }
         }
@@ -58,9 +101,12 @@ public static class Tools
         return s;
     }
 
-    public static async Task<string> Capture(string tool, IEnumerable<string> args, CancellationToken token)
+    public static Task<string> Capture(string tool, IEnumerable<string> args, CancellationToken token)
+        => CaptureExecutable(Require(tool), tool, args, token);
+
+    public static async Task<string> CaptureExecutable(string exePath, string label, IEnumerable<string> args, CancellationToken token)
     {
-        using var p = new Process { StartInfo = StartInfo(Require(tool), args) };
+        using var p = new Process { StartInfo = StartInfo(exePath, args) };
         p.Start();
         var stdout = p.StandardOutput.ReadToEndAsync();
         var stderr = p.StandardError.ReadToEndAsync();
@@ -70,7 +116,7 @@ public static class Tools
         var error = await stderr;
         token.ThrowIfCancellationRequested();
         if (p.ExitCode != 0)
-            throw new InvalidOperationException($"{tool} failed ({p.ExitCode}): {error.Trim()}");
+            throw new InvalidOperationException($"{label} failed ({p.ExitCode}): {error.Trim()}");
         return output;
     }
 
@@ -84,14 +130,15 @@ public static class Tools
         catch (System.ComponentModel.Win32Exception) { }
     }
 
-    public static async Task<double> Duration(string path, CancellationToken token)
+    public static async Task<double> Duration(string path, CancellationToken token, FfmpegInstallation? installation = null)
     {
-        var s = await Capture("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path], token);
+        var ffprobe = installation?.FfprobePath ?? Require("ffprobe");
+        var s = await CaptureExecutable(ffprobe, "ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path], token);
         if (double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var n) && double.IsFinite(n) && n > 0)
             return n;
 
         // Fallback for containers (some MKV/WebM/TS files) where format=duration is N/A.
-        var streamOut = await Capture("ffprobe", ["-v", "error", "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", path], token);
+        var streamOut = await CaptureExecutable(ffprobe, "ffprobe", ["-v", "error", "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", path], token);
         double max = 0;
         foreach (var line in streamOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -101,9 +148,10 @@ public static class Tools
         return max;
     }
 
-    public static async Task<HashSet<string>> ListedEncoders(CancellationToken token)
+    public static async Task<HashSet<string>> ListedEncoders(CancellationToken token, FfmpegInstallation? installation = null)
     {
-        var s = await Capture("ffmpeg", ["-hide_banner", "-encoders"], token);
+        var ffmpeg = installation?.FfmpegPath ?? Require("ffmpeg");
+        var s = await CaptureExecutable(ffmpeg, "ffmpeg", ["-hide_banner", "-encoders"], token);
         return Regex.Matches(s, @"(?m)^\s*V\S{5}\s+(\S+)").Select(m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
     }
 
@@ -122,9 +170,10 @@ public static class Tools
         }
     }
 
-    public static async Task<string?> FindWorkingVaapiDevice(Encoder encoder, Mode mode, bool highBitDepth, CancellationToken token)
+    public static async Task<string?> FindWorkingVaapiDevice(Encoder encoder, Mode mode, bool highBitDepth, CancellationToken token, FfmpegInstallation? installation = null)
     {
         if (!OperatingSystem.IsLinux() || encoder.Family != "vaapi") return null;
+        var ffmpeg = installation?.FfmpegPath ?? Require("ffmpeg");
         var uploadFmt = EncodingPlan.VaapiUploadFormat(encoder, highBitDepth);
         var preset = EncodingPlan.Preset(encoder, mode, highBitDepth);
         foreach (var dev in VaapiRenderNodes())
@@ -134,7 +183,7 @@ public static class Tools
             c.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                await Capture("ffmpeg",
+                await CaptureExecutable(ffmpeg, "ffmpeg",
                     ["-hide_banner", "-v", "error", "-vaapi_device", dev, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", "-vf", $"format={uploadFmt},hwupload", ..preset, "-f", "null", "-"],
                     c.Token);
                 return dev;
@@ -145,11 +194,14 @@ public static class Tools
         return null;
     }
 
-    public static async Task<string?> Probe(ConversionOptions o, CancellationToken token)
+    public static async Task<string?> Probe(ConversionOptions o, CancellationToken token, FfmpegInstallation? installation = null)
     {
         if (o.Format == "mp3") return null;
         if (!EncodingPlan.Compatible(o.Format, o.Encoder))
             throw new ArgumentException(EncodingPlan.CompatibilityHint(o.Format, o.Encoder) ?? "Incompatible format and encoder.");
+
+        var ffmpeg = installation?.FfmpegPath ?? Require("ffmpeg");
+        var bitDepth = o.ResolvedBitDepth;
 
         if (o.Encoder.Family == "vaapi")
         {
@@ -157,17 +209,17 @@ public static class Tools
                 throw new PlatformNotSupportedException("VAAPI encoders are supported on Linux only.");
             var dev = !string.IsNullOrWhiteSpace(o.VaapiDevice)
                 ? o.VaapiDevice
-                : await FindWorkingVaapiDevice(o.Encoder, o.Mode, o.HighBitDepth, token);
+                : await FindWorkingVaapiDevice(o.Encoder, o.Mode, bitDepth >= 10, token, installation);
             if (string.IsNullOrWhiteSpace(dev))
-                throw new InvalidOperationException($"No working Linux VAAPI render node found for {o.Encoder.Id} ({(o.HighBitDepth ? "10-bit" : "8-bit")}). Choose a software encoder or 8-bit.");
+                throw new InvalidOperationException($"No working Linux VAAPI render node found for {o.Encoder.Id} ({bitDepth}-bit). Choose a software encoder or 8-bit.");
 
             using var cVa = CancellationTokenSource.CreateLinkedTokenSource(token);
             cVa.CancelAfter(TimeSpan.FromSeconds(20));
-            var uploadFmt = EncodingPlan.VaapiUploadFormat(o.Encoder, o.HighBitDepth);
+            var uploadFmt = EncodingPlan.VaapiUploadFormat(o.Encoder, bitDepth >= 10);
             try
             {
-                await Capture("ffmpeg",
-                    ["-hide_banner", "-v", "error", "-vaapi_device", dev, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", "-vf", $"format={uploadFmt},hwupload", ..EncodingPlan.Preset(o.Encoder, o.Mode, o.HighBitDepth), "-f", "null", "-"],
+                await CaptureExecutable(ffmpeg, "ffmpeg",
+                    ["-hide_banner", "-v", "error", "-vaapi_device", dev, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", "-vf", $"format={uploadFmt},hwupload", ..EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth), "-f", "null", "-"],
                     cVa.Token);
                 return dev;
             }
@@ -179,10 +231,11 @@ public static class Tools
 
         using var c = CancellationTokenSource.CreateLinkedTokenSource(token);
         c.CancelAfter(TimeSpan.FromSeconds(30));
+        var extraDeviceArgs = EncodingPlan.BuildHardwareDeviceProbeArgs(o.Encoder, o.HardwareDeviceId);
         try
         {
-            await Capture("ffmpeg",
-                ["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", ..EncodingPlan.Preset(o.Encoder, o.Mode, o.HighBitDepth), "-f", "null", "-"],
+            await CaptureExecutable(ffmpeg, "ffmpeg",
+                ["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", ..EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth), ..extraDeviceArgs, "-f", "null", "-"],
                 c.Token);
             return null;
         }
@@ -201,7 +254,8 @@ public static class Tools
         string quality,
         int fragments,
         bool downloadSubtitles = false,
-        string? subtitleLanguages = null)
+        string? subtitleLanguages = null,
+        FfmpegInstallation? installation = null)
     {
         if (!IsWebUrl(url)) throw new ArgumentException("Enter an HTTP or HTTPS media URL.");
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException(folder);
@@ -210,6 +264,10 @@ public static class Tools
             if (cookies.IndexOfAny(['\r', '\n']) >= 0) throw new ArgumentException("Invalid cookie file path.");
             if (!File.Exists(cookies)) throw new FileNotFoundException("Cookie file not found", cookies);
         }
+
+        var ffmpegLocation = installation is { IsValidPair: true }
+            ? installation.DirectoryPath
+            : Path.GetDirectoryName(Require("ffmpeg")) ?? Require("ffmpeg");
 
         List<string> a =
         [
@@ -221,7 +279,7 @@ public static class Tools
             "--progress-template", "download:VC_PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.playlist_index)s|%(info.n_entries)s",
             playlist ? "--yes-playlist" : "--no-playlist",
             "--concurrent-fragments", Math.Clamp(fragments, 1, 16).ToString(CultureInfo.InvariantCulture),
-            "--ffmpeg-location", Require("ffmpeg"),
+            "--ffmpeg-location", ffmpegLocation,
             "-P", folder,
             "-o", "%(title).180B [%(id)s].%(ext)s"
         ];
@@ -300,7 +358,8 @@ public static class Tools
         }
         line = Regex.Replace(line, @"(--cookies(?:\s+|=))(?:'[^']*'|""[^""]*""|\S+)", "$1[cookie file]", RegexOptions.IgnoreCase);
         line = Regex.Replace(line, @"(cookies=)[^,\s'""]+", "$1[cookie file]", RegexOptions.IgnoreCase);
-        line = Regex.Replace(line, @"(Authorization|Cookie)\s*:\s*[^\r\n]+", "$1: [redacted]", RegexOptions.IgnoreCase);
+        line = Regex.Replace(line, @"(Authorization|Cookie|Api-Key)\s*:\s*[^\r\n]+", "$1: [redacted]", RegexOptions.IgnoreCase);
+        line = Regex.Replace(line, @"(api[_-]?key=)[^&\s'""]+", "$1[redacted]", RegexOptions.IgnoreCase);
         line = Regex.Replace(line, @"https?://[^\s'""<>]+", "[URL]", RegexOptions.IgnoreCase);
         return line.Length > 1500 ? line[..1500] + "…" : line;
     }

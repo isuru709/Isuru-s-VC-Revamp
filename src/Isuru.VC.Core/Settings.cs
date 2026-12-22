@@ -50,15 +50,11 @@ public sealed class AppSettings
 
     public bool DesktopNotifications { get; set; } = true;
 
+    private static readonly object SaveGate = new();
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public static string DefaultPath()
-    {
-        var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        if (string.IsNullOrWhiteSpace(baseDir))
-            baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
-        return Path.Combine(baseDir, "IsuruVC", "settings.json");
-    }
+        => Path.Combine(AppConstants.DefaultAppDataDirectory(), "settings.json");
 
     public static AppSettings Load(string? path = null)
     {
@@ -88,17 +84,20 @@ public sealed class AppSettings
     public static void Save(AppSettings settings, string? path = null)
     {
         path ??= DefaultPath();
-        try
+        lock (SaveGate)
         {
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-            var temp = path + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(settings, JsonOptions));
-            File.Move(temp, path, overwrite: true);
-        }
-        catch
-        {
-            // Non-fatal: settings persistence should never break core workflows.
+            try
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                var temp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(settings, JsonOptions));
+                File.Move(temp, path, overwrite: true);
+            }
+            catch
+            {
+                // Non-fatal: settings persistence should never break core workflows.
+            }
         }
     }
 }

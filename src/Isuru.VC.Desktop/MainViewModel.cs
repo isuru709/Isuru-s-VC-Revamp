@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using Isuru.VC.Core;
 using Isuru.VC.Core.Capabilities;
 using Isuru.VC.Core.Dependencies;
+using Isuru.VC.Core.Ffmpeg;
 using Isuru.VC.Core.Player;
 using Isuru.VC.Desktop.ViewModels;
 
@@ -28,12 +29,19 @@ public partial class QueueItem : ObservableObject
 public partial class MainViewModel : ObservableObject, IDisposable
 {
     private readonly SecretStore secrets = new();
+    private readonly DependencyOperationLock operationLock = new();
+    private readonly FfmpegInstallationService ffmpegInstallService = new();
+    private readonly FfmpegCandidateDiscoveryService ffmpegDiscoveryService = new();
+    private readonly FfmpegValidationService ffmpegValidationService = new();
+    private readonly FfmpegUpdateService ffmpegUpdateService;
+    private readonly FfmpegRollbackService ffmpegRollbackService;
     private readonly MpvConfigurationService mpvConfig = new();
     private readonly MpvPluginManager mpvPluginManager;
     private readonly MpvController mpvController = new();
     private readonly EncoderCapabilityService capabilityService = new();
     private readonly DependencyUpdateService dependencyService;
 
+    public FfmpegCompatibilityViewModel FfmpegCompatibility { get; }
     public HardwareDiagnosticsViewModel Hardware { get; }
     public PlayerViewModel Player { get; }
     public SubtitleWorkspaceViewModel Subtitles { get; }
@@ -42,6 +50,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<QueueItem> Files { get; } = [];
     // Starts EMPTY until real hardware/software probe completes — never displays unverified GPU encoders.
     public ObservableCollection<Encoder> Encoders { get; } = [];
+    public ObservableCollection<UsableDeviceOption> AvailableGpuDevices { get; } = [];
+
+    [ObservableProperty] private UsableDeviceOption? selectedGpuDevice;
+    public bool HasMultipleGpuDevices => AvailableGpuDevices.Count > 1;
 
     public string[] Formats => EncodingPlan.Formats;
     public Resolution[] Resolutions => EncodingPlan.Resolutions;
@@ -190,7 +202,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool CanStopDownload => IsDownloading || DownloadPaused;
     public string DownloadLabel => DownloadPaused ? "Resume download" : "Start download";
     public bool HasCompletedDownload => !string.IsNullOrWhiteSpace(LastCompletedDownloadPath) && File.Exists(LastCompletedDownloadPath);
-    public bool HasWork => IsDownloading || IsConverting || IsUpdating || Subtitles.IsBusy;
+    public bool HasWork => IsDownloading || IsConverting || IsUpdating || Subtitles.IsBusy || Plugins.IsBusy || FfmpegCompatibility.IsBusy;
     public bool CookiesActive => !string.IsNullOrWhiteSpace(Cookies);
     public string CookiesBadgeText => CookiesActive
         ? $"Using local cookies file: {Path.GetFileName(Cookies)} (never persisted)"
@@ -211,14 +223,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public MainViewModel()
     {
         mpvPluginManager = new MpvPluginManager(mpvConfig);
-        dependencyService = new DependencyUpdateService(mpvConfig, mpvPluginManager);
+        dependencyService = new DependencyUpdateService(mpvConfig, mpvPluginManager, null, operationLock);
+        ffmpegUpdateService = new FfmpegUpdateService(ffmpegInstallService, ffmpegValidationService, operationLock);
+        ffmpegRollbackService = new FfmpegRollbackService(ffmpegInstallService, operationLock);
 
         Hardware = new HardwareDiagnosticsViewModel(capabilityService, AddLog, s => Status = s);
         Player = new PlayerViewModel(mpvController, mpvConfig, () => Cookies.Trim(), AddLog, s => Status = s, SaveSettings);
         Subtitles = new SubtitleWorkspaceViewModel(secrets, () => Player, () => LastCompletedDownloadPath, () => Options(), AddLog, s => Status = s, SaveSettings);
-        Plugins = new PluginManagerViewModel(dependencyService, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+        Plugins = new PluginManagerViewModel(dependencyService, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning || operationLock.HasActiveMediaJobs, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+        FfmpegCompatibility = new FfmpegCompatibilityViewModel(
+            ffmpegInstallService, ffmpegDiscoveryService, ffmpegValidationService, ffmpegUpdateService, ffmpegRollbackService,
+            async () =>
+            {
+                await Hardware.ScanAsync(forceRefresh: true);
+                await Plugins.RefreshDependencies();
+            },
+            AddLog, s => Status = s);
 
         Hardware.ReportUpdated += OnHardwareReportUpdated;
+        AvailableGpuDevices.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasMultipleGpuDevices));
 
         // Cross-tab workflow bindings (Stage 9)
         Player.RequestSearchSubtitlesForVideo += video =>
@@ -348,8 +371,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
             savedPreferredEncoderId = value.Id;
             if (HighBitDepth && !CanToggle10Bit && value.Id != "libvvenc")
                 HighBitDepth = false;
+            RefreshAvailableGpuDevicesForEncoder(value);
+        }
+        else
+        {
+            AvailableGpuDevices.Clear();
+            SelectedGpuDevice = null;
         }
         SaveSettings();
+    }
+
+    private void RefreshAvailableGpuDevicesForEncoder(Encoder enc)
+    {
+        var prevId = SelectedGpuDevice?.DeviceId;
+        AvailableGpuDevices.Clear();
+        var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == enc.Id && c.IsUsable);
+        if (cap?.UsableDevices is { Count: > 0 } devices && enc.Family != "cpu")
+        {
+            foreach (var d in devices) AvailableGpuDevices.Add(d);
+            SelectedGpuDevice = AvailableGpuDevices.FirstOrDefault(d => d.DeviceId == prevId) ?? AvailableGpuDevices[0];
+        }
+        else
+        {
+            SelectedGpuDevice = null;
+        }
+        OnPropertyChanged(nameof(HasMultipleGpuDevices));
     }
 
     partial void OnHighBitDepthChanged(bool value)
@@ -386,6 +432,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void ApplyHardwareReport(HardwareProbeReport report)
     {
         verifiedCapabilities = report.Capabilities;
+        FfmpegCompatibility.UpdateFromHardwareReport(report);
         RebuildVerifiedEncoderDropdown(notifyIfFallback: true);
     }
 
@@ -643,6 +690,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task RefreshTools()
     {
+        // 1. Resolve & validate paired FFmpeg + FFprobe first so all downstream probes use the pinned pair
+        await FfmpegCompatibility.InitializeAsync();
         await Task.WhenAll(
             Hardware.ScanAsync(forceRefresh: false),
             Plugins.RefreshDependencies(),
@@ -652,8 +701,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private ConversionOptions Options(string? vaapiDev = null)
     {
         var enc = Encoder ?? Encoders.FirstOrDefault() ?? EncodingPlan.Encoders[1];
-        if (vaapiDev == null && enc.Family == "vaapi")
-            vaapiDev = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == enc.Id && c.IsUsable)?.DeviceIdentifier;
+        string? hwDeviceId = null;
+        if (enc.Family == "vaapi")
+        {
+            vaapiDev ??= SelectedGpuDevice?.DeviceId
+                ?? verifiedCapabilities.FirstOrDefault(c => c.EncoderId == enc.Id && c.IsUsable)?.DeviceIdentifier;
+        }
+        else if (enc.Family != "cpu" && SelectedGpuDevice != null && SelectedGpuDevice.DeviceId != "auto")
+        {
+            hwDeviceId = SelectedGpuDevice.DeviceId;
+        }
 
         return new ConversionOptions(
             Format,
@@ -663,13 +720,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
             string.IsNullOrWhiteSpace(Subtitle) ? null : Path.GetFullPath(Subtitle.Trim()),
             PreserveAspect,
             HighBitDepth,
-            vaapiDev);
+            vaapiDev,
+            null,
+            HighBitDepth ? 10 : 8,
+            hwDeviceId);
     }
 
     [RelayCommand]
     private async Task Convert()
     {
         if (IsConverting) return;
+        IDisposable? mediaLease = null;
+        try { mediaLease = operationLock.AcquireMediaJobLease("Video conversion"); }
+        catch (Exception ex) { Error(ex.Message); return; }
+
         IsConverting = true;
         ConversionProgress = 0;
         PauseLabel = "Pause";
@@ -685,8 +749,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (!string.IsNullOrWhiteSpace(CustomName) && items.Length > 1)
                 throw new InvalidOperationException("Custom filename applies to one file only.");
 
-            var exe = Tools.Require("ffmpeg");
-            Tools.Require("ffprobe");
+            // Pin the validated paired FFmpeg + FFprobe installation for the entire batch job
+            var pinned = await ffmpegInstallService.ResolveActiveAsync(forceRefresh: false, token);
+            if (pinned == null || !pinned.IsValidPair)
+                throw new InvalidOperationException(pinned?.ValidationError ?? "No valid paired FFmpeg and FFprobe installation found. Check Tools & Plugins.");
+            var exe = pinned.FfmpegPath;
             if (Format != "mp3" && Encoder == null)
                 throw new InvalidOperationException("No verified encoder is selected. Run hardware detection in Tools & Plugins.");
 
@@ -707,9 +774,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 item.Detail = "";
             }
 
-            // Keep pre-conversion probe as an additional verification of the exact selected settings.
+            // Keep pre-conversion probe as an additional verification of the exact selected settings on the pinned binary.
             ConversionStatus = "Verifying selected encoder settings…";
-            var verifiedDev = await Tools.Probe(o, token);
+            var verifiedDev = await Tools.Probe(o, token, pinned);
             if (verifiedDev != null) o = o with { VaapiDevice = verifiedDev };
 
             foreach (var item in items)
@@ -731,7 +798,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     var burn = o.Format != "mp3" && o.Subtitle != null;
                     if (burn) EncodingPlan.PrepareSubtitleFile(o.Subtitle!, Path.Combine(work, "subtitle.srt"));
 
-                    var duration = await Tools.Duration(input, token);
+                    var duration = await Tools.Duration(input, token, pinned);
                     ConversionStatus = $"{index + 1}/{items.Length} • {item.FileName}";
                     AddLog($"Converting {ConversionStatus}");
 
@@ -806,6 +873,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            mediaLease?.Dispose();
             conversionCts = null;
             IsConverting = false;
             PauseLabel = "Pause";
@@ -843,6 +911,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private async Task Download()
     {
         if (!DownloadIdle) return;
+        IDisposable? mediaLease = null;
+        try { mediaLease = operationLock.AcquireMediaJobLease("Media download"); }
+        catch (Exception ex) { Error(ex.Message); return; }
+
         IsDownloading = true;
         pauseRequested = false;
         using var cts = new CancellationTokenSource();
@@ -864,10 +936,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
+                var pinned = await ffmpegInstallService.ResolveActiveAsync(forceRefresh: false, cts.Token);
                 exe = Tools.Require("yt-dlp");
                 args = Tools.DownloadArgs(
                     Url.Trim(), targetDir, Cookies.Trim(), Playlist, !VideoDownload, Quality,
-                    (int)(Fragments ?? 16), DownloadSubtitles, DownloadSubtitleLanguages);
+                    (int)(Fragments ?? 16), DownloadSubtitles, DownloadSubtitleLanguages, pinned);
                 DownloadProgress = 0;
             }
 
@@ -943,6 +1016,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            mediaLease?.Dispose();
             downloadCts = null;
             IsDownloading = false;
             Status = DownloadStatus;
@@ -1031,5 +1105,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     public void StopPlayer() => Player.StopPlayer();
-    public void Dispose() => Player.Dispose();
+    public void Dispose()
+    {
+        try { conversionCts?.Cancel(); } catch { }
+        try { downloadCts?.Cancel(); } catch { }
+        Hardware.Dispose();
+        FfmpegCompatibility.Dispose();
+        Player.Dispose();
+    }
 }

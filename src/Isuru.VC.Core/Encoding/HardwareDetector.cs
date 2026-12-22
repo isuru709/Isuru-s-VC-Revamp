@@ -67,34 +67,55 @@ public static class HardwareDetector
         bool hasNvidiaSmi = false;
         if (Tools.Find("nvidia-smi") is { } nvsmi)
         {
-            var res = await RunOptionalToolAsync(nvsmi, ["--query-gpu=name", "--format=csv,noheader"], token);
+            var res = await RunOptionalToolAsync(nvsmi, ["--query-gpu=index,name,driver_version,pci.bus_id", "--format=csv,noheader"], token);
             if (res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.Stdout))
             {
                 hasNvidiaSmi = true;
                 foreach (var line in res.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (!gpus.Any(g => g.Vendor == "NVIDIA" && g.Name.Contains(line, StringComparison.OrdinalIgnoreCase)))
-                        gpus.Add(new GpuDeviceInfo("NVIDIA", line, null, null, "nvidia"));
+                    var parts = line.Split(',').Select(p => p.Trim()).ToArray();
+                    if (parts.Length < 2) continue;
+                    int? idx = int.TryParse(parts[0], out var parsedIdx) ? parsedIdx : null;
+                    var name = parts[1];
+                    var drvVer = parts.Length > 2 ? parts[2] : "nvidia";
+                    var pci = parts.Length > 3 ? parts[3] : null;
+                    var existingIdx = gpus.FindIndex(g => g.Vendor == "NVIDIA" &&
+                        (g.Name.Contains(name, StringComparison.OrdinalIgnoreCase) || (!string.IsNullOrWhiteSpace(pci) && string.Equals(g.PciId, pci, StringComparison.OrdinalIgnoreCase))));
+                    if (existingIdx >= 0)
+                        gpus[existingIdx] = gpus[existingIdx] with { DriverHint = drvVer, VendorDeviceIndex = idx ?? gpus[existingIdx].VendorDeviceIndex };
+                    else
+                        gpus.Add(new GpuDeviceInfo("NVIDIA", name, pci, null, drvVer, idx));
                 }
             }
         }
 
+        // Architecture-aware and distribution-aware runtime discovery (never hardcodes /usr/lib/x86_64-linux-gnu)
+        var libs = Isuru.VC.Core.Ffmpeg.FfmpegCompatibilityService.DiscoverGpuRuntimeLibraries();
         bool hasVainfo = Tools.Find("vainfo") != null;
-        bool hasIntelRuntime = Directory.Exists("/usr/lib/x86_64-linux-gnu/dri") &&
-            (File.Exists("/usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so") ||
-             File.Exists("/usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so") ||
-             File.Exists("/usr/lib/x86_64-linux-gnu/libmfxhw64.so.1") ||
-             File.Exists("/usr/lib/x86_64-linux-gnu/libvpl.so.2"));
-        bool hasAmdRuntime = Directory.Exists("/usr/lib/x86_64-linux-gnu/dri") &&
-            (File.Exists("/usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so") ||
-             File.Exists("/usr/lib/x86_64-linux-gnu/libamfrt64.so.1"));
+        bool hasIntelRuntime = libs.Any(l =>
+            l.EndsWith("iHD_drv_video.so", StringComparison.Ordinal) ||
+            l.EndsWith("i965_drv_video.so", StringComparison.Ordinal) ||
+            l.EndsWith("libmfxhw64.so.1", StringComparison.Ordinal) ||
+            l.EndsWith("libvpl.so.2", StringComparison.Ordinal));
+        bool hasAmdRuntime = libs.Any(l =>
+            l.EndsWith("radeonsi_drv_video.so", StringComparison.Ordinal) ||
+            l.EndsWith("libamfrt64.so.1", StringComparison.Ordinal));
 
         bool hasNvidia = hasNvidiaSmi || gpus.Any(g => g.Vendor == "NVIDIA");
         bool hasAmd = gpus.Any(g => g.Vendor == "AMD");
         bool hasIntel = gpus.Any(g => g.Vendor == "Intel");
 
-        var sig = $"linux|{string.Join(';', gpus.Select(g => $"{g.Vendor}:{g.PciId}:{g.RenderNode}:{g.DriverHint}"))}|nv:{hasNvidiaSmi}|va:{hasVainfo}|im:{hasIntelRuntime}|am:{hasAmdRuntime}";
+        var kernel = File.Exists("/proc/sys/kernel/osrelease") ? TryReadText("/proc/sys/kernel/osrelease")?.Trim() ?? "" : "";
+        var permSig = string.Join(',', gpus.Where(g => g.RenderNode != null).Select(g => $"{g.RenderNode}:{(CanOpenNode(g.RenderNode!) ? "rw" : "no")}"));
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        var sig = $"linux|{arch}|{kernel}|{string.Join(';', gpus.Select(g => $"{g.Vendor}:{g.PciId}:{g.RenderNode}:{g.DriverHint}:{g.VendorDeviceIndex}"))}|perm:{permSig}|libs:{libs.Count}|nv:{hasNvidiaSmi}|va:{hasVainfo}|im:{hasIntelRuntime}|am:{hasAmdRuntime}";
         return new HardwareEnvironment("Linux", gpus, hasNvidia, hasAmd, hasIntel, hasNvidiaSmi, hasVainfo, hasIntelRuntime, hasAmdRuntime, sig);
+    }
+
+    private static bool CanOpenNode(string path)
+    {
+        try { using var fs = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite); return true; }
+        catch { return false; }
     }
 
     private static async Task<HardwareEnvironment> DetectWindowsAsync(CancellationToken token)
@@ -125,14 +146,31 @@ public static class HardwareDetector
         bool hasNvidiaSmi = false;
         if (Tools.Find("nvidia-smi") is { } nvsmi)
         {
-            var res = await RunOptionalToolAsync(nvsmi, ["--query-gpu=name", "--format=csv,noheader"], token);
-            hasNvidiaSmi = res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.Stdout);
+            var res = await RunOptionalToolAsync(nvsmi, ["--query-gpu=index,name,driver_version", "--format=csv,noheader"], token);
+            if (res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.Stdout))
+            {
+                hasNvidiaSmi = true;
+                foreach (var line in res.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var parts = line.Split(',').Select(p => p.Trim()).ToArray();
+                    if (parts.Length < 2) continue;
+                    int? idx = int.TryParse(parts[0], out var parsedIdx) ? parsedIdx : null;
+                    var name = parts[1];
+                    var drv = parts.Length > 2 ? parts[2] : null;
+                    var existingIdx = gpus.FindIndex(g => g.Vendor == "NVIDIA" && g.Name.Contains(name, StringComparison.OrdinalIgnoreCase));
+                    if (existingIdx >= 0)
+                        gpus[existingIdx] = gpus[existingIdx] with { DriverHint = drv ?? gpus[existingIdx].DriverHint, VendorDeviceIndex = idx };
+                    else
+                        gpus.Add(new GpuDeviceInfo("NVIDIA", name, null, null, drv, idx));
+                }
+            }
         }
 
         bool hasNvidia = hasNvidiaSmi || gpus.Any(g => g.Vendor == "NVIDIA");
         bool hasAmd = gpus.Any(g => g.Vendor == "AMD");
         bool hasIntel = gpus.Any(g => g.Vendor == "Intel");
-        var sig = $"windows|{string.Join(';', gpus.Select(g => $"{g.Vendor}:{g.Name}:{g.DriverHint}"))}|nv:{hasNvidiaSmi}";
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        var sig = $"windows|{arch}|{Environment.OSVersion.Version}|{string.Join(';', gpus.Select(g => $"{g.Vendor}:{g.Name}:{g.DriverHint}:{g.VendorDeviceIndex}"))}|nv:{hasNvidiaSmi}";
         return new HardwareEnvironment("Windows", gpus, hasNvidia, hasAmd, hasIntel, hasNvidiaSmi, false, hasIntel, hasAmd, sig);
     }
 

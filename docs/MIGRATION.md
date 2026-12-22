@@ -16,7 +16,7 @@ MainWindow.xaml.vb blob 01c6a8cb57ee9a884e4b0657f4de84c2892de0c3; MainWindow.xam
 | 1477–1526 local playback | separate Player tab with local file/URL, fullscreen and shared cookies | Implemented |
 | 1527–1628 theme and cookies | Fluent light/dark, local cookie path not persisted | Implemented |
 | 85–113 toast and completion dialogs | in-app status and log | Native desktop toast not ported |
-| 1059–1080, 1449–1476 tutorial/readme/website | docs and README | Legacy tutorial video not bundled; website button retained at https://isuruhub.site |
+| 1059–1080, 1449–1476 tutorial/readme/website | `06 Help`, `AppConstants`, docs, and README | Legacy tutorial video not bundled; historical expired domain `https://isuruhub.site` replaced with active website `https://isuruhub.us` |
 
 ## Intentional compatibility changes
 * 8-bit is the default except VVC. Explicit optional 10-bit for compatible encoders; do not force 12-bit based on a decoder listing. Test all real GPU combinations, including drivers.

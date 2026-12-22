@@ -30,7 +30,7 @@ public partial class MainWindow : Window
             if (vm.HasWork)
             {
                 e.Cancel = true;
-                vm.Status = "Stop active conversions or downloads before closing.";
+                vm.Status = "Stop or wait for active conversions, downloads, subtitle jobs, or dependency updates before closing.";
             }
             else
             {
@@ -135,7 +135,7 @@ public partial class MainWindow : Window
 
     private void Website_Click(object? s, RoutedEventArgs e)
     {
-        try { Tools.OpenExternal("https://isuruhub.site"); }
+        try { Tools.OpenExternal(AppConstants.WebsiteUrl); }
         catch (Exception ex) { vm.Status = ex.Message; }
     }
 

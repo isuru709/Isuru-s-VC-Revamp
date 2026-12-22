@@ -147,6 +147,7 @@ try
 
     // Stage 2–12 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins & rollback)
     await Isuru.VC.Checks.Stage2To12Tests.RunUnitTestsAsync(root);
+    await Isuru.VC.Checks.Stage12CompatibilityTests.RunUnitTestsAsync(Check);
 
     if (args.Contains("--media"))
     {
@@ -379,6 +380,7 @@ try
 
         // Stage 2–12 real host media/GPU/muxing/IPC integration tests
         await Isuru.VC.Checks.Stage2To12Tests.RunMediaIntegrationTestsAsync(root, output, t);
+        await Isuru.VC.Checks.Stage12CompatibilityTests.RunMediaIntegrationTestsAsync(Check);
     }
 }
 finally

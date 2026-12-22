@@ -71,8 +71,9 @@ public sealed class EncoderCapabilityService
         }
 
         var version = await getFfmpegVersion(ffmpegPath, token);
+        var binFingerprint = ComputeBinaryFingerprint(ffmpegPath, version);
 
-        if (!forceRefresh && TryLoadCache(ffmpegPath, version, env.Signature) is { } cached)
+        if (!forceRefresh && TryLoadCache(ffmpegPath, version, env.Signature, binFingerprint) is { } cached)
         {
             if (onProgress != null)
             {
@@ -107,9 +108,33 @@ public sealed class EncoderCapabilityService
         await Task.WhenAll(tasks);
 
         var recommended = ChooseRecommendedEncoder(results);
-        var report = new HardwareProbeReport(env, ffmpegPath, version, results, recommended, DateTimeOffset.UtcNow, false);
+        var report = new HardwareProbeReport(
+            env, ffmpegPath, version, results, recommended, DateTimeOffset.UtcNow, false,
+            binFingerprint, AppConstants.EncoderPresetSchemaVersion);
         SaveCache(report);
         return report;
+    }
+
+    public async Task<ProfileCapabilityResult> ProbeProfileAsync(
+        Encoder enc,
+        Mode mode,
+        int bitDepth,
+        string? deviceId = null,
+        CancellationToken token = default)
+    {
+        var ffmpegPath = findFfmpeg();
+        if (string.IsNullOrWhiteSpace(ffmpegPath))
+            return new ProfileCapabilityResult(mode, bitDepth, deviceId, false, EncoderVerificationStatus.NotCompiledIntoFfmpeg, "FFmpeg executable not found.");
+
+        var vaapiDev = enc.Family == "vaapi" ? deviceId : null;
+        var hwDev = enc.Family != "vaapi" ? deviceId : null;
+        var args = BuildProbeArgs(enc, mode, bitDepth, vaapiDev, hwDev);
+        var res = await probeRunner(ffmpegPath, args, perEncoderTimeout, token);
+        if (res.ExitCode == 0)
+            return new ProfileCapabilityResult(mode, bitDepth, deviceId, true, EncoderVerificationStatus.Available, null);
+
+        var st = ClassifyFailure(res.Stderr, res.TimedOut, enc.Family);
+        return new ProfileCapabilityResult(mode, bitDepth, deviceId, false, st, SummarizeError(res.Stderr, res.TimedOut));
     }
 
     public async Task<EncoderCapability> ProbeSingleAsync(Encoder enc, CancellationToken token = default)
@@ -189,15 +214,17 @@ public sealed class EncoderCapabilityService
     private async Task<EncoderCapability> ProbeCpuEncoderAsync(Encoder enc, string ffmpegPath, string version, CancellationToken token)
     {
         var now = DateTimeOffset.UtcNow;
-        bool isVvcOnly10 = enc.Id == "libvvenc";
+        bool isVvcOnly10 = EncodingPlan.IsMandatory10Bit(enc);
         bool supports8 = false;
         bool supports10 = false;
+        bool supports12 = false;
         string? failReason = null;
+        string? corrective = null;
         EncoderVerificationStatus status = EncoderVerificationStatus.Available;
 
         if (!isVvcOnly10)
         {
-            var args8 = BuildProbeArgs(enc, Mode.Fast, highBit: false, vaapiDevice: null);
+            var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null);
             var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
             if (res8.ExitCode == 0)
             {
@@ -207,12 +234,13 @@ public sealed class EncoderCapabilityService
             {
                 status = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
                 failReason = SummarizeError(res8.Stderr, res8.TimedOut);
+                corrective = SuggestCorrectiveAction(status, enc.Family);
             }
         }
 
         if (EncodingPlan.Supports10Bit(enc) && (supports8 || isVvcOnly10))
         {
-            var args10 = BuildProbeArgs(enc, Mode.Fast, highBit: true, vaapiDevice: null);
+            var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null);
             var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
             if (res10.ExitCode == 0)
             {
@@ -222,18 +250,29 @@ public sealed class EncoderCapabilityService
             {
                 status = ClassifyFailure(res10.Stderr, res10.TimedOut, enc.Family);
                 failReason = SummarizeError(res10.Stderr, res10.TimedOut);
+                corrective = SuggestCorrectiveAction(status, enc.Family);
             }
         }
 
-        if (supports8 || supports10)
+        if (EncodingPlan.Supports12Bit(enc) && (supports8 || supports10))
+        {
+            var args12 = BuildProbeArgs(enc, Mode.Fast, 12, vaapiDevice: null);
+            var res12 = await probeRunner(ffmpegPath, args12, perEncoderTimeout, token);
+            supports12 = res12.ExitCode == 0;
+        }
+
+        if (supports8 || supports10 || supports12)
         {
             status = EncoderVerificationStatus.Available;
             failReason = null;
+            corrective = null;
         }
 
+        var display = isVvcOnly10 ? $"{enc.Label} (10-bit only)" : enc.Label;
         return new EncoderCapability(
-            enc.Id, enc.Label, enc.Family, "CPU", "System Processor", "cpu",
-            true, status, supports8, supports10, failReason, now, version);
+            enc.Id, display, enc.Family, "CPU", "System Processor", "cpu",
+            true, status, supports8, supports10, failReason, now, version,
+            supports12, [new UsableDeviceOption("cpu", "System Processor", "CPU", supports8, supports10, supports12)], corrective);
     }
 
     private async Task<EncoderCapability> ProbeVendorHardwareEncoderAsync(
@@ -245,31 +284,86 @@ public sealed class EncoderCapabilityService
     {
         var now = DateTimeOffset.UtcNow;
         var vendor = VendorForFamily(enc.Family);
-        var gpu = env.Gpus.FirstOrDefault(g => string.Equals(g.Vendor, vendor, StringComparison.OrdinalIgnoreCase));
-        var devName = gpu?.Name ?? $"{vendor} GPU";
+        var matchingGpus = env.Gpus.Where(g => string.Equals(g.Vendor, vendor, StringComparison.OrdinalIgnoreCase)).ToList();
 
-        var args8 = BuildProbeArgs(enc, Mode.Fast, highBit: false, vaapiDevice: null);
-        var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
+        // Enumerate per-GPU devices for multi-GPU NVENC; for AMF/QSV or single GPU, probe cleanly without unsupported flags.
+        var usableDevices = new List<UsableDeviceOption>();
+        EncoderVerificationStatus lastStatus = EncoderVerificationStatus.ProbeFailed;
+        string? lastError = null;
+        string? lastCorrective = null;
 
-        if (res8.ExitCode != 0)
+        if (enc.Family == "nvenc" && matchingGpus.Count > 1)
         {
-            var failStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
+            for (int i = 0; i < matchingGpus.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var gpu = matchingGpus[i];
+                var idxStr = (gpu.VendorDeviceIndex ?? i).ToString();
+                var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null, hardwareDeviceId: idxStr);
+                var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
+                if (res8.ExitCode == 0)
+                {
+                    bool s10 = false;
+                    if (EncodingPlan.Supports10Bit(enc))
+                    {
+                        var r10 = await probeRunner(ffmpegPath, BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: idxStr), perEncoderTimeout, token);
+                        s10 = r10.ExitCode == 0;
+                    }
+                    usableDevices.Add(new UsableDeviceOption(idxStr, gpu.Name, vendor, true, s10));
+                }
+                else
+                {
+                    lastStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
+                    lastError = SummarizeError(res8.Stderr, res8.TimedOut);
+                    lastCorrective = SuggestCorrectiveAction(lastStatus, enc.Family, res8.Stderr);
+                }
+            }
+
+            if (usableDevices.Count > 0)
+            {
+                var primary = usableDevices[0];
+                return new EncoderCapability(
+                    enc.Id, enc.Label, enc.Family, vendor, primary.DeviceName, primary.DeviceId,
+                    true, EncoderVerificationStatus.Available,
+                    usableDevices.Any(d => d.Supports8Bit),
+                    usableDevices.Any(d => d.Supports10Bit),
+                    null, now, version, false, usableDevices, null);
+            }
+
+            var fallbackGpu = matchingGpus[0];
             return new EncoderCapability(
-                enc.Id, enc.Label, enc.Family, vendor, devName, gpu?.PciId,
-                true, failStatus, false, false, SummarizeError(res8.Stderr, res8.TimedOut), now, version);
+                enc.Id, enc.Label, enc.Family, vendor, fallbackGpu.Name, fallbackGpu.PciId,
+                true, lastStatus, false, false, lastError, now, version, false, null, lastCorrective);
+        }
+
+        var singleGpu = matchingGpus.FirstOrDefault();
+        var devName = singleGpu?.Name ?? $"{vendor} GPU";
+        var singleDevId = enc.Family == "nvenc" && singleGpu?.VendorDeviceIndex is int vIdx ? vIdx.ToString() : null;
+
+        var argsSingle8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null, hardwareDeviceId: singleDevId);
+        var resSingle8 = await probeRunner(ffmpegPath, argsSingle8, perEncoderTimeout, token);
+
+        if (resSingle8.ExitCode != 0)
+        {
+            var failStatus = ClassifyFailure(resSingle8.Stderr, resSingle8.TimedOut, enc.Family);
+            return new EncoderCapability(
+                enc.Id, enc.Label, enc.Family, vendor, devName, singleGpu?.PciId,
+                true, failStatus, false, false, SummarizeError(resSingle8.Stderr, resSingle8.TimedOut), now, version,
+                false, null, SuggestCorrectiveAction(failStatus, enc.Family, resSingle8.Stderr));
         }
 
         bool supports10 = false;
         if (EncodingPlan.Supports10Bit(enc))
         {
-            var args10 = BuildProbeArgs(enc, Mode.Fast, highBit: true, vaapiDevice: null);
+            var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: singleDevId);
             var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
             supports10 = res10.ExitCode == 0;
         }
 
+        usableDevices.Add(new UsableDeviceOption(singleDevId ?? singleGpu?.PciId ?? "auto", devName, vendor, true, supports10));
         return new EncoderCapability(
-            enc.Id, enc.Label, enc.Family, vendor, devName, gpu?.PciId,
-            true, EncoderVerificationStatus.Available, true, supports10, null, now, version);
+            enc.Id, enc.Label, enc.Family, vendor, devName, singleDevId ?? singleGpu?.PciId,
+            true, EncoderVerificationStatus.Available, true, supports10, null, now, version, false, usableDevices, null);
     }
 
     private async Task<EncoderCapability> ProbeVaapiEncoderAsync(
@@ -292,19 +386,24 @@ public sealed class EncoderCapabilityService
             return new EncoderCapability(
                 enc.Id, enc.Label, enc.Family, "VAAPI", "No /dev/dri/renderD* device", null,
                 true, EncoderVerificationStatus.HardwareNotFound, false, false,
-                "No Linux DRM render node (/dev/dri/renderD*) found.", now, version);
+                "No Linux DRM render node (/dev/dri/renderD*) found.", now, version,
+                false, null, "Ensure VA-API kernel DRM drivers are loaded and your user belongs to the 'render' or 'video' group.");
         }
 
         EncoderVerificationStatus lastStatus = EncoderVerificationStatus.UnsupportedCodec;
         string? lastError = null;
+        string? lastCorrective = null;
         GpuDeviceInfo? lastGpu = renderGpus[0];
+
+        // Discover and retain ALL usable render nodes (not just the first!)
+        var usableNodes = new List<(GpuDeviceInfo Gpu, UsableDeviceOption Option)>();
 
         foreach (var gpu in renderGpus)
         {
             token.ThrowIfCancellationRequested();
             lastGpu = gpu;
             var dev = gpu.RenderNode!;
-            var args8 = BuildProbeArgs(enc, Mode.Fast, highBit: false, vaapiDevice: dev);
+            var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: dev);
             var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
 
             if (res8.ExitCode == 0)
@@ -312,32 +411,51 @@ public sealed class EncoderCapabilityService
                 bool supports10 = false;
                 if (EncodingPlan.Supports10Bit(enc))
                 {
-                    var args10 = BuildProbeArgs(enc, Mode.Fast, highBit: true, vaapiDevice: dev);
+                    var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: dev);
                     var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
                     supports10 = res10.ExitCode == 0;
                 }
-
-                var label = $"{gpu.Vendor} VAAPI • {CodecLabel(enc.Id)} ({Path.GetFileName(dev)})";
-                return new EncoderCapability(
-                    enc.Id, label, enc.Family, gpu.Vendor, gpu.Name, dev,
-                    true, EncoderVerificationStatus.Available, true, supports10, null, now, version);
+                usableNodes.Add((gpu, new UsableDeviceOption(dev, gpu.Name, gpu.Vendor, true, supports10)));
             }
+            else
+            {
+                lastStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
+                lastError = SummarizeError(res8.Stderr, res8.TimedOut);
+                lastCorrective = SuggestCorrectiveAction(lastStatus, enc.Family, res8.Stderr);
+            }
+        }
 
-            lastStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
-            lastError = SummarizeError(res8.Stderr, res8.TimedOut);
+        if (usableNodes.Count > 0)
+        {
+            var primary = usableNodes[0];
+            var allOpts = usableNodes.Select(x => x.Option).ToList();
+            var label = usableNodes.Count == 1
+                ? $"{primary.Gpu.Vendor} VAAPI • {CodecLabel(enc.Id)} ({Path.GetFileName(primary.Option.DeviceId)})"
+                : $"{primary.Gpu.Vendor} VAAPI • {CodecLabel(enc.Id)} ({Path.GetFileName(primary.Option.DeviceId)} +{usableNodes.Count - 1})";
+
+            return new EncoderCapability(
+                enc.Id, label, enc.Family, primary.Gpu.Vendor, primary.Gpu.Name, primary.Option.DeviceId,
+                true, EncoderVerificationStatus.Available,
+                allOpts.Any(d => d.Supports8Bit),
+                allOpts.Any(d => d.Supports10Bit),
+                null, now, version, false, allOpts, null);
         }
 
         return new EncoderCapability(
             enc.Id, enc.Label, enc.Family, lastGpu?.Vendor ?? "VAAPI", lastGpu?.Name ?? "VAAPI device", lastGpu?.RenderNode,
-            true, lastStatus, false, false, lastError ?? "No VAAPI render node supports this codec.", now, version);
+            true, lastStatus, false, false, lastError ?? "No VAAPI render node supports this codec.", now, version,
+            false, null, lastCorrective);
     }
 
     public static string[] BuildProbeArgs(Encoder enc, Mode mode, bool highBit, string? vaapiDevice)
+        => BuildProbeArgs(enc, mode, highBit ? 10 : 8, vaapiDevice, null);
+
+    public static string[] BuildProbeArgs(Encoder enc, Mode mode, int bitDepth, string? vaapiDevice, string? hardwareDeviceId = null)
     {
-        var preset = EncodingPlan.Preset(enc, mode, highBit);
+        var preset = EncodingPlan.Preset(enc, mode, bitDepth);
         if (enc.Family == "vaapi")
         {
-            var uploadFmt = EncodingPlan.VaapiUploadFormat(enc, highBit);
+            var uploadFmt = EncodingPlan.VaapiUploadFormat(enc, bitDepth >= 10);
             return
             [
                 "-hide_banner", "-v", "error",
@@ -350,12 +468,14 @@ public sealed class EncoderCapabilityService
             ];
         }
 
+        var extraDev = EncodingPlan.BuildHardwareDeviceProbeArgs(enc, hardwareDeviceId);
         return
         [
             "-hide_banner", "-v", "error",
             "-f", "lavfi", "-i", "color=size=320x240:rate=25",
             "-frames:v", "3",
             ..preset,
+            ..extraDev,
             "-f", "null", "-"
         ];
     }
@@ -364,19 +484,76 @@ public sealed class EncoderCapabilityService
     {
         if (timedOut) return EncoderVerificationStatus.TimedOut;
         var lower = (stderr ?? "").ToLowerInvariant();
+
         if (lower.Contains("permission denied") || lower.Contains("operation not permitted"))
             return EncoderVerificationStatus.PermissionDenied;
-        if (lower.Contains("no usable encoding") || lower.Contains("no usable encoding profile") || lower.Contains("unsupported") || lower.Contains("not supported"))
-            return EncoderVerificationStatus.UnsupportedCodec;
-        if (lower.Contains("cannot load libcuda") || lower.Contains("nvcuda") || lower.Contains("mfx") || lower.Contains("amf") ||
-            lower.Contains("driver does not support") || lower.Contains("failed to initialise vaapi") || lower.Contains("no capable devices") ||
-            lower.Contains("device creation failed") || lower.Contains("cannot open display"))
-            return family == "nvenc" && lower.Contains("no capable devices")
-                ? EncoderVerificationStatus.HardwareNotFound
-                : EncoderVerificationStatus.DriverOrRuntimeUnavailable;
+
         if (lower.Contains("unknown encoder"))
             return EncoderVerificationStatus.NotCompiledIntoFfmpeg;
+
+        // Check NVIDIA driver / SDK version mismatch BEFORE generic "not supported"!
+        if (lower.Contains("driver does not support the required nvenc api version") ||
+            lower.Contains("minimum required nvidia driver") ||
+            lower.Contains("required nvenc api version"))
+            return EncoderVerificationStatus.OldDriver;
+
+        if (lower.Contains("cannot load libcuda") || lower.Contains("cannot load nvcuda") ||
+            lower.Contains("cannot load nvencodeapi") || lower.Contains("cannot load libnvidia-encode") ||
+            lower.Contains("cannot open shared object file") || lower.Contains("error while loading shared libraries"))
+            return EncoderVerificationStatus.MissingSharedLibrary;
+
+        if (lower.Contains("unrecognized option") || lower.Contains("option not found") || lower.Contains("invalid argument"))
+            return EncoderVerificationStatus.InvalidEncoderArgument;
+
+        if (lower.Contains("out of memory") || lower.Contains("incompatible client key") || lower.Contains("maximum number of concurrent sessions"))
+            return EncoderVerificationStatus.ResourceExhausted;
+
+        if (lower.Contains("unsupported pixel format") || lower.Contains("10 bit encode not supported") ||
+            lower.Contains("10-bit") && lower.Contains("not supported") || lower.Contains("12-bit") && lower.Contains("not supported"))
+            return EncoderVerificationStatus.UnsupportedBitDepth;
+
+        if (lower.Contains("no capable devices") || lower.Contains("requested gpu") && lower.Contains("not found"))
+            return family == "nvenc" ? EncoderVerificationStatus.HardwareNotFound : EncoderVerificationStatus.WrongGpuDevice;
+
+        if (lower.Contains("invalid gpu") || lower.Contains("cannot select device"))
+            return EncoderVerificationStatus.WrongGpuDevice;
+
+        if (lower.Contains("mfx") || lower.Contains("onevpl") || lower.Contains("amf") ||
+            lower.Contains("failed to initialise vaapi") || lower.Contains("device creation failed") ||
+            lower.Contains("cannot open display") || lower.Contains("openencodesessionex failed"))
+            return EncoderVerificationStatus.DriverOrRuntimeUnavailable;
+
+        if (lower.Contains("unsupported profile") || lower.Contains("profile not supported"))
+            return EncoderVerificationStatus.UnsupportedProfile;
+
+        if (lower.Contains("no usable encoding") || lower.Contains("does not support") ||
+            lower.Contains("unsupported") || lower.Contains("not supported"))
+            return EncoderVerificationStatus.UnsupportedCodec;
+
         return EncoderVerificationStatus.ProbeFailed;
+    }
+
+    public static string? SuggestCorrectiveAction(EncoderVerificationStatus status, string family, string? stderr = null)
+    {
+        if (family == "nvenc" && !string.IsNullOrWhiteSpace(stderr))
+        {
+            var nv = Isuru.VC.Core.Ffmpeg.FfmpegCompatibilityService.ParseNvidiaError(stderr);
+            if (nv != null) return nv.CorrectiveAction;
+        }
+        return status switch
+        {
+            EncoderVerificationStatus.OldDriver => "Update your GPU graphics driver, or select a compatible FFmpeg build in Tools & Plugins.",
+            EncoderVerificationStatus.MissingSharedLibrary => "Install the required GPU runtime/driver shared library (e.g., NVIDIA driver, Mesa VA-API, or Intel media driver).",
+            EncoderVerificationStatus.DriverOrRuntimeUnavailable => family == "qsv"
+                ? "Install Intel Media Driver / oneVPL runtime, or use verified VAAPI / CPU encoders instead."
+                : "Install or update the GPU media runtime driver for this vendor.",
+            EncoderVerificationStatus.PermissionDenied => "Add your Linux user to the 'render' and 'video' groups (e.g. sudo usermod -aG render,video $USER) and re-login.",
+            EncoderVerificationStatus.UnsupportedCodec => "This GPU hardware does not support this codec (an older FFmpeg build cannot add missing hardware codecs).",
+            EncoderVerificationStatus.UnsupportedBitDepth => "Disable 10-bit/12-bit encoding or use an 8-bit profile.",
+            EncoderVerificationStatus.ResourceExhausted => "Close other video encoders/streams using the GPU and retry.",
+            EncoderVerificationStatus.TimedOut => "Encoder probe timed out; retry or choose a verified software encoder.",
+            _ => null
+        };
     }
 
     public static string SummarizeError(string stderr, bool timedOut)
@@ -411,15 +588,34 @@ public sealed class EncoderCapabilityService
     public static IReadOnlyList<Encoder> FilterUsableEncoders(
         IReadOnlyList<EncoderCapability> caps,
         string format,
-        bool require10Bit = false)
+        bool require10Bit = false,
+        int? requiredBitDepth = null,
+        bool includeMandatory10BitIn8BitMode = false)
     {
+        int targetBitDepth = requiredBitDepth ?? (require10Bit ? 10 : 8);
         var list = new List<Encoder>();
         foreach (var cap in caps)
         {
             if (!cap.IsUsable) continue;
-            if (require10Bit && !cap.Supports10Bit) continue;
             var baseEnc = EncodingPlan.AllEncoders.FirstOrDefault(e => e.Id == cap.EncoderId);
             if (baseEnc == null) continue;
+
+            if (targetBitDepth == 12)
+            {
+                if (!cap.Supports12Bit) continue;
+            }
+            else if (targetBitDepth == 10)
+            {
+                if (!cap.Supports10Bit) continue;
+            }
+            else
+            {
+                // Ordinary 8-bit mode strictly requires verified 8-bit support;
+                // mandatory 10-bit encoders (libvvenc) are excluded unless explicitly requested.
+                if (!cap.Supports8Bit && !(includeMandatory10BitIn8BitMode && EncodingPlan.IsMandatory10Bit(baseEnc) && cap.Supports10Bit))
+                    continue;
+            }
+
             if (format != "mp3" && !EncodingPlan.Compatible(format, baseEnc)) continue;
             list.Add(baseEnc with { Label = cap.DisplayName });
         }
@@ -429,11 +625,12 @@ public sealed class EncoderCapabilityService
     public static string FormatDiagnosticReport(HardwareProbeReport report)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("=== Isuru's VC — Hardware & Encoder Diagnostics ===");
+        sb.AppendLine($"=== {AppConstants.AppName} — Hardware & Encoder Diagnostics ===");
         sb.AppendLine($"Checked At : {report.CheckedAt:u} {(report.FromCache ? "(cached)" : "(fresh probe)")}");
         sb.AppendLine($"OS         : {report.Environment.OperatingSystemName}");
         sb.AppendLine($"FFmpeg     : {report.FfmpegPath ?? "MISSING"}");
         sb.AppendLine($"Version    : {report.FfmpegVersion}");
+        sb.AppendLine($"Binary FP  : {report.BinaryFingerprint ?? "N/A"}");
         sb.AppendLine($"Recommended: {report.RecommendedEncoderId ?? "None"}");
         sb.AppendLine();
         sb.AppendLine("--- Detected Graphics Adapters ---");
@@ -448,12 +645,27 @@ public sealed class EncoderCapabilityService
         foreach (var c in report.Capabilities)
         {
             var reason = string.IsNullOrWhiteSpace(c.FailureReason) ? "" : $" — {c.FailureReason}";
-            sb.AppendLine($"  • {c.EncoderId,-12} | {c.StatusDisplay,-28} | {c.BitDepthSummary,-14} | {c.DeviceName}{reason}");
+            var fix = string.IsNullOrWhiteSpace(c.CorrectiveAction) ? "" : $" [Fix: {c.CorrectiveAction}]";
+            var devs = c.UsableDevices is { Count: > 1 } ? $" [{c.UsableDevices.Count} devices]" : "";
+            sb.AppendLine($"  • {c.EncoderId,-12} | {c.StatusDisplay,-28} | {c.BitDepthSummary,-18} | {c.DeviceName}{devs}{reason}{fix}");
         }
         return sb.ToString();
     }
 
-    private HardwareProbeReport? TryLoadCache(string ffmpegPath, string version, string envSignature)
+    private static string ComputeBinaryFingerprint(string ffmpegPath, string version)
+    {
+        var active = Tools.GetActiveFfmpegInstallation();
+        if (active != null && string.Equals(active.FfmpegPath, ffmpegPath, StringComparison.OrdinalIgnoreCase))
+            return active.IdentityFingerprint;
+
+        var ffSha = Isuru.VC.Core.Ffmpeg.FfmpegInstallationService.ComputeFileSha256(ffmpegPath);
+        var dir = Path.GetDirectoryName(ffmpegPath) ?? "";
+        var probeExe = Path.Combine(dir, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+        var fpSha = File.Exists(probeExe) ? Isuru.VC.Core.Ffmpeg.FfmpegInstallationService.ComputeFileSha256(probeExe) : "";
+        return $"{ffmpegPath}|{ffSha}|{fpSha}|{version}|schema:{AppConstants.EncoderPresetSchemaVersion}";
+    }
+
+    private HardwareProbeReport? TryLoadCache(string ffmpegPath, string version, string envSignature, string binFingerprint)
     {
         try
         {
@@ -461,10 +673,18 @@ public sealed class EncoderCapabilityService
             var json = File.ReadAllText(cachePath);
             var cached = JsonSerializer.Deserialize<HardwareProbeReport>(json, JsonOptions);
             if (cached == null) return null;
+            if (cached.SchemaVersion != AppConstants.EncoderPresetSchemaVersion) return null;
             if (!string.Equals(cached.FfmpegPath, ffmpegPath, StringComparison.Ordinal)) return null;
             if (!string.Equals(cached.FfmpegVersion, version, StringComparison.Ordinal)) return null;
+            if (!string.Equals(cached.BinaryFingerprint, binFingerprint, StringComparison.Ordinal)) return null;
             if (!string.Equals(cached.Environment.Signature, envSignature, StringComparison.Ordinal)) return null;
-            if (DateTimeOffset.UtcNow - cached.CheckedAt > TimeSpan.FromDays(7)) return null;
+
+            // Do not persist transient failures (timeout / resource exhaustion) for 7 days!
+            bool hasTransientFailure = cached.Capabilities.Any(c =>
+                c.Status is EncoderVerificationStatus.TimedOut or EncoderVerificationStatus.ResourceExhausted);
+            var maxAge = hasTransientFailure ? TimeSpan.FromMinutes(5) : TimeSpan.FromDays(7);
+            if (DateTimeOffset.UtcNow - cached.CheckedAt > maxAge) return null;
+
             return cached with { FromCache = true };
         }
         catch
@@ -479,7 +699,7 @@ public sealed class EncoderCapabilityService
         {
             var dir = Path.GetDirectoryName(cachePath);
             if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-            var tmp = cachePath + ".tmp";
+            var tmp = $"{cachePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(report, JsonOptions));
             File.Move(tmp, cachePath, overwrite: true);
         }

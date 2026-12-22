@@ -14,6 +14,50 @@ public sealed class SubtitleMuxService
         "aac", "mp3", "ac3", "eac3", "alac", "opus", "flac", "mp2"
     };
 
+    public static Mp4CompatibilityPlan AnalyzeMp4Compatibility(SubtitleMuxRequest request, MediaInspectionResult inspection)
+    {
+        var omitted = new List<string>();
+        var lossy = new List<string>();
+        var warnings = new List<string>();
+
+        var badVideo = inspection.VideoStreams.FirstOrDefault(v => !Mp4CompatibleVideoCodecs.Contains(v.CodecName));
+        var badAudio = inspection.AudioStreams.FirstOrDefault(a => !Mp4CompatibleAudioCodecs.Contains(a.CodecName));
+        bool canCopyVA = badVideo == null && badAudio == null;
+        if (badVideo != null) warnings.Add($"Video codec '{badVideo.CodecName}' cannot be stream-copied into MP4.");
+        if (badAudio != null) warnings.Add($"Audio codec '{badAudio.CodecName}' cannot be stream-copied into MP4.");
+
+        foreach (var sub in request.ExternalSubtitles)
+        {
+            var ext = Path.GetExtension(sub.FilePath).ToLowerInvariant();
+            if (ext is ".ass" or ".ssa")
+                lossy.Add($"External '{Path.GetFileName(sub.FilePath)}' ({ext.ToUpperInvariant()} styling will be flattened to MP4 mov_text)");
+            else if (ext is ".sup" or ".idx" or ".sub")
+                omitted.Add($"External bitmap subtitle '{Path.GetFileName(sub.FilePath)}' cannot be muxed into MP4");
+        }
+
+        var selectedExisting = request.KeepExistingSubtitleIndices != null
+            ? inspection.SubtitleStreams.Where(s => request.KeepExistingSubtitleIndices.Contains(s.Index)).ToList()
+            : inspection.SubtitleStreams.ToList();
+
+        foreach (var s in selectedExisting)
+        {
+            if (s.CodecName is "ass" or "ssa")
+                lossy.Add($"Embedded track #{s.Index} ({s.CodecName}, {s.Language ?? "und"}) will lose ASS/SSA styling in MP4 mov_text");
+            else if (s.CodecName is not ("mov_text" or "subrip" or "srt" or "webvtt"))
+                omitted.Add($"Embedded non-text subtitle track #{s.Index} ({s.CodecName}, {s.Language ?? "und"}) will be omitted in MP4");
+        }
+
+        if (inspection.AttachmentStreams.Count > 0)
+            omitted.Add($"{inspection.AttachmentStreams.Count} embedded font/attachment stream(s) will be omitted in MP4");
+
+        bool requiresConfirm = omitted.Count > 0 || lossy.Count > 0;
+        var rec = requiresConfirm || !canCopyVA
+            ? "Use Instant MKV soft merge to preserve all video/audio codecs, ASS/SSA styling, bitmap subtitles, and font attachments without loss."
+            : "Fully compatible with lossless MP4 mov_text soft merge.";
+
+        return new Mp4CompatibilityPlan(canCopyVA, requiresConfirm, omitted, lossy, warnings, rec);
+    }
+
     public async Task<SubtitleMuxResult> MuxAsync(
         SubtitleMuxRequest request,
         Action<double>? onProgress = null,
@@ -31,6 +75,7 @@ public sealed class SubtitleMuxService
                 throw new FileNotFoundException("External subtitle file not found.", sub.FilePath);
         }
 
+        var pinnedInstall = Tools.GetActiveFfmpegInstallation();
         var inspection = await MediaMetadataService.InspectAsync(request.InputVideoPath, token);
         if (inspection.VideoStreams.Count == 0)
             throw new InvalidOperationException("Input file does not contain a video stream.");
@@ -39,6 +84,33 @@ public sealed class SubtitleMuxService
         Directory.CreateDirectory(fullFolder);
 
         var warnings = new List<string>();
+        int expectedKeptSubs = 0;
+
+        if (request.Mode == SubtitleMuxMode.InstantMp4Soft)
+        {
+            var mp4Plan = AnalyzeMp4Compatibility(request, inspection);
+            if (!mp4Plan.CanStreamCopyVideoAndAudio)
+                throw new InvalidOperationException(string.Join(" ", mp4Plan.Warnings) + " " + mp4Plan.Recommendation);
+            if (mp4Plan.RequiresConfirmation && !request.ConfirmLossyMp4Changes)
+            {
+                var details = string.Join("; ", mp4Plan.LossyConversions.Concat(mp4Plan.OmittedTracks));
+                throw new InvalidOperationException(
+                    $"MP4 confirmation required before lossy conversion or track omission: {details}. {mp4Plan.Recommendation}");
+            }
+            warnings.AddRange(mp4Plan.LossyConversions);
+            warnings.AddRange(mp4Plan.OmittedTracks);
+            expectedKeptSubs = (request.KeepExistingSubtitleIndices != null
+                ? inspection.SubtitleStreams.Where(s => request.KeepExistingSubtitleIndices.Contains(s.Index))
+                : inspection.SubtitleStreams)
+                .Count(s => s.CodecName is "mov_text" or "subrip" or "srt" or "ass" or "ssa" or "webvtt");
+        }
+        else if (request.Mode == SubtitleMuxMode.InstantMkvSoft)
+        {
+            expectedKeptSubs = request.KeepExistingSubtitleIndices != null
+                ? inspection.SubtitleStreams.Count(s => request.KeepExistingSubtitleIndices.Contains(s.Index))
+                : inspection.SubtitleStreams.Count;
+        }
+
         var targetExt = request.Mode switch
         {
             SubtitleMuxMode.InstantMkvSoft => "mkv",
@@ -72,7 +144,7 @@ public sealed class SubtitleMuxService
                 ffmpegArgs = BuildMkvSoftMuxArgs(request, inspection, tempPath, workDir, warnings);
             }
 
-            var ffmpeg = Tools.Require("ffmpeg");
+            var ffmpeg = pinnedInstall?.FfmpegPath ?? Tools.Require("ffmpeg");
             var job = new RunningJob();
             var duration = inspection.DurationSeconds;
 
@@ -95,12 +167,9 @@ public sealed class SubtitleMuxService
             if (!File.Exists(tempPath) || new FileInfo(tempPath).Length == 0)
                 throw new IOException("FFmpeg produced an empty or missing output file.");
 
-            // Post-verify output streams via FFprobe before promoting the temp file.
+            // Comprehensive post-mux verification against the expected stream mapping plan
             var verified = await MediaMetadataService.InspectAsync(tempPath, token);
-            if (verified.VideoStreams.Count == 0)
-                throw new IOException("Verification failed: output contains no video stream.");
-            if (request.Mode != SubtitleMuxMode.PermanentBurnIn && request.ExternalSubtitles.Count > 0 && verified.SubtitleStreams.Count == 0)
-                throw new IOException("Verification failed: expected subtitle stream was not written to output.");
+            VerifyMuxOutputPlan(request, inspection, verified, expectedKeptSubs, warnings);
 
             if (File.Exists(destPath))
                 destPath = EncodingPlan.SafeOutput(request.InputVideoPath, fullFolder, targetExt, defaultStem);
@@ -115,7 +184,9 @@ public sealed class SubtitleMuxService
                 verified.VideoStreams.Count,
                 verified.AudioStreams.Count,
                 verified.SubtitleStreams.Count,
-                warnings);
+                warnings,
+                verified.ChapterCount,
+                verified.AttachmentStreams.Count);
         }
         finally
         {
@@ -123,6 +194,71 @@ public sealed class SubtitleMuxService
                 try { File.Delete(tempPath); } catch { }
             if (Directory.Exists(workDir))
                 try { Directory.Delete(workDir, true); } catch { }
+        }
+    }
+
+    private static void VerifyMuxOutputPlan(
+        SubtitleMuxRequest request,
+        MediaInspectionResult source,
+        MediaInspectionResult output,
+        int expectedKeptSubs,
+        List<string> warnings)
+    {
+        if (output.VideoStreams.Count == 0)
+            throw new IOException("Verification failed: output contains no video stream.");
+
+        if (request.Mode is SubtitleMuxMode.InstantMkvSoft or SubtitleMuxMode.InstantMp4Soft)
+        {
+            if (output.VideoStreams.Count != source.VideoStreams.Count)
+                throw new IOException($"Verification failed: expected {source.VideoStreams.Count} video track(s), found {output.VideoStreams.Count}.");
+            if (output.AudioStreams.Count != source.AudioStreams.Count)
+                throw new IOException($"Verification failed: expected {source.AudioStreams.Count} audio track(s), found {output.AudioStreams.Count}.");
+
+            // Confirm lossless stream copy (video & audio codecs unchanged)
+            for (int i = 0; i < source.VideoStreams.Count; i++)
+            {
+                if (!string.Equals(source.VideoStreams[i].CodecName, output.VideoStreams[i].CodecName, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"Verification failed: video track #{i} codec changed from '{source.VideoStreams[i].CodecName}' to '{output.VideoStreams[i].CodecName}' during instant merge.");
+            }
+            for (int i = 0; i < source.AudioStreams.Count; i++)
+            {
+                if (!string.Equals(source.AudioStreams[i].CodecName, output.AudioStreams[i].CodecName, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"Verification failed: audio track #{i} codec changed from '{source.AudioStreams[i].CodecName}' to '{output.AudioStreams[i].CodecName}' during instant merge.");
+            }
+
+            int expectedTotalSubs = expectedKeptSubs + request.ExternalSubtitles.Count;
+            if (output.SubtitleStreams.Count != expectedTotalSubs)
+                throw new IOException($"Verification failed: expected {expectedTotalSubs} subtitle track(s) ({expectedKeptSubs} kept + {request.ExternalSubtitles.Count} added), found {output.SubtitleStreams.Count}.");
+
+            // Verify newly appended subtitle metadata & dispositions
+            for (int i = 0; i < request.ExternalSubtitles.Count; i++)
+            {
+                var spec = request.ExternalSubtitles[i];
+                var actual = output.SubtitleStreams[expectedKeptSubs + i];
+                var expectedLang = SubtitleLanguage.FindByCode(spec.LanguageCode3).Code3;
+                if (!string.Equals(actual.Language, expectedLang, StringComparison.OrdinalIgnoreCase))
+                    warnings.Add($"Subtitle track #{expectedKeptSubs + i} language tag reported as '{actual.Language ?? "und"}' instead of '{expectedLang}'.");
+                if (request.Mode == SubtitleMuxMode.InstantMp4Soft && !string.Equals(actual.CodecName, "mov_text", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"Verification failed: MP4 subtitle track codec is '{actual.CodecName}' instead of mov_text.");
+                if (request.Mode == SubtitleMuxMode.InstantMkvSoft && spec.IsDefault && !actual.IsDefault)
+                    warnings.Add($"Subtitle track '{spec.Title}' default disposition was not reported as active.");
+                if (request.Mode == SubtitleMuxMode.InstantMkvSoft && spec.IsForced && !actual.IsForced)
+                    warnings.Add($"Subtitle track '{spec.Title}' forced disposition was not reported as active.");
+            }
+
+            if (request.Mode == SubtitleMuxMode.InstantMkvSoft)
+            {
+                if (output.AttachmentStreams.Count != source.AttachmentStreams.Count)
+                    throw new IOException($"Verification failed: expected {source.AttachmentStreams.Count} attachment stream(s), found {output.AttachmentStreams.Count}.");
+                if (source.ChapterCount > 0 && output.ChapterCount < source.ChapterCount)
+                    throw new IOException($"Verification failed: expected {source.ChapterCount} chapter(s), found {output.ChapterCount}.");
+            }
+        }
+
+        if (source.DurationSeconds > 0 && output.DurationSeconds > 0 &&
+            Math.Abs(output.DurationSeconds - source.DurationSeconds) > Math.Max(3.0, source.DurationSeconds * 0.05))
+        {
+            warnings.Add($"Output duration ({output.DurationSeconds:F1}s) differs noticeably from source ({source.DurationSeconds:F1}s).");
         }
     }
 

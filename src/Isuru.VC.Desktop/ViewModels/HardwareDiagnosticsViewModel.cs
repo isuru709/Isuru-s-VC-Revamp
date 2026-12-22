@@ -7,12 +7,15 @@ using Isuru.VC.Core.Capabilities;
 
 namespace Isuru.VC.Desktop.ViewModels;
 
-public partial class HardwareDiagnosticsViewModel : ObservableObject
+public partial class HardwareDiagnosticsViewModel : ObservableObject, IDisposable
 {
     private readonly EncoderCapabilityService service;
     private readonly Action<string> log;
     private readonly Action<string> setStatus;
+    private readonly object scanLock = new();
     private CancellationTokenSource? scanCts;
+    private long scanGeneration;
+    private bool disposed;
 
     public ObservableCollection<GpuDeviceInfo> DetectedGpus { get; } = [];
     public ObservableCollection<EncoderCapability> Capabilities { get; } = [];
@@ -27,6 +30,7 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject
 
     public bool CanScan => !IsScanning;
     public HardwareProbeReport? LatestReport { get; private set; }
+    public long ActiveScanGeneration => Interlocked.Read(ref scanGeneration);
 
     public event Action<HardwareProbeReport>? ReportUpdated;
 
@@ -39,10 +43,23 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject
 
     public async Task ScanAsync(bool forceRefresh)
     {
-        scanCts?.Cancel();
-        scanCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        scanCts = cts;
+        if (disposed) return;
+
+        long myGeneration = Interlocked.Increment(ref scanGeneration);
+        CancellationTokenSource cts;
+        CancellationTokenSource? oldCts;
+        lock (scanLock)
+        {
+            oldCts = scanCts;
+            cts = new CancellationTokenSource();
+            scanCts = cts;
+        }
+
+        if (oldCts != null)
+        {
+            try { oldCts.Cancel(); } catch { }
+            try { oldCts.Dispose(); } catch { }
+        }
 
         IsScanning = true;
         SummaryText = forceRefresh
@@ -52,6 +69,11 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject
         try
         {
             var report = await Task.Run(() => service.DetectAllAsync(forceRefresh, null, cts.Token), cts.Token);
+
+            // Guard against race condition: ignore stale results from superseded scans
+            if (disposed || Interlocked.Read(ref scanGeneration) != myGeneration)
+                return;
+
             LatestReport = report;
 
             DetectedGpus.Clear();
@@ -76,17 +98,49 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
-            SummaryText = "Hardware scan cancelled.";
+            // Only update status if NO newer scan superseded us
+            if (!disposed && Interlocked.Read(ref scanGeneration) == myGeneration)
+                SummaryText = "Hardware scan cancelled.";
         }
         catch (Exception ex)
         {
-            SummaryText = "Hardware detection error: " + ex.Message;
-            log(SummaryText);
-            setStatus(SummaryText);
+            if (!disposed && Interlocked.Read(ref scanGeneration) == myGeneration)
+            {
+                SummaryText = "Hardware detection error: " + ex.Message;
+                log(SummaryText);
+                setStatus(SummaryText);
+            }
         }
         finally
         {
-            IsScanning = false;
+            // Critical race fix: ONLY the currently active scan generation may clear IsScanning!
+            if (!disposed && Interlocked.Read(ref scanGeneration) == myGeneration)
+                IsScanning = false;
+
+            lock (scanLock)
+            {
+                if (ReferenceEquals(scanCts, cts))
+                    scanCts = null;
+            }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        Interlocked.Increment(ref scanGeneration);
+        CancellationTokenSource? cts;
+        lock (scanLock)
+        {
+            cts = scanCts;
+            scanCts = null;
+        }
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
         }
     }
 

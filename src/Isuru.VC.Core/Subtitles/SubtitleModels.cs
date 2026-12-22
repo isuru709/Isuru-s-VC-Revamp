@@ -171,7 +171,16 @@ public sealed record SubtitleMuxRequest(
     IReadOnlyList<ExternalSubtitleTrack> ExternalSubtitles,
     IReadOnlyList<int>? KeepExistingSubtitleIndices = null,
     ConversionOptions? BurnInOptions = null,
-    string? CustomOutputName = null);
+    string? CustomOutputName = null,
+    bool ConfirmLossyMp4Changes = false);
+
+public sealed record Mp4CompatibilityPlan(
+    bool CanStreamCopyVideoAndAudio,
+    bool RequiresConfirmation,
+    IReadOnlyList<string> OmittedTracks,
+    IReadOnlyList<string> LossyConversions,
+    IReadOnlyList<string> Warnings,
+    string Recommendation);
 
 public sealed record SubtitleMuxResult(
     string OutputPath,
@@ -179,4 +188,6 @@ public sealed record SubtitleMuxResult(
     int VideoStreamCount,
     int AudioStreamCount,
     int SubtitleStreamCount,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    int ChapterCount = 0,
+    int AttachmentCount = 0);

@@ -45,7 +45,7 @@
           <Button Classes="header"
                   Content="Website"
                   Click="Website_Click"
-                  ToolTip.Tip="Open https://isuruhub.site" />
+                  ToolTip.Tip="Open https://isuruhub.us" />
         </WrapPanel>
       </Grid>
     </Border>
@@ -175,6 +175,11 @@
                   </Grid>
 
                   <TextBlock Classes="muted" FontSize="12" Text="{Binding EncoderDetectionNotice}" />
+
+                  <StackPanel Spacing="4" IsVisible="{Binding HasMultipleGpuDevices}" IsEnabled="{Binding IsVideo}">
+                    <TextBlock Classes="label" Text="GPU device (multiple verified devices)" />
+                    <ComboBox ItemsSource="{Binding AvailableGpuDevices}" SelectedItem="{Binding SelectedGpuDevice}" HorizontalAlignment="Stretch" />
+                  </StackPanel>
 
                   <!-- Inline compatibility warning banner -->
                   <Border Classes="warning" IsVisible="{Binding HasCompatibilityWarning}">
@@ -354,6 +359,7 @@
       <TabItem Header="05  Tools &amp; Plugins">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <StackPanel Spacing="12" Margin="0,12,8,6">
+            <views:FfmpegCompatibilityView DataContext="{Binding FfmpegCompatibility}" />
             <views:HardwareDiagnosticsView DataContext="{Binding Hardware}" />
             <views:PluginManagerView DataContext="{Binding Plugins}" />
 
@@ -397,7 +403,7 @@
                 <TextBlock Classes="muted" Text="• Profiles &amp; Safety: Compress (96k audio), Fast (128k audio), Quality (256k audio). Existing media is never overwritten; API keys and cookies are never stored in settings.json or logged." />
                 <TextBlock Classes="muted" Text="• Keyboard shortcuts: Ctrl+O add files · Delete remove selected file · Enter in path box adds file · Ctrl+Shift+T toggle Dark/Light theme · Alt+S search online subtitles inside mpv (with uosc)." />
                 <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" Margin="0,6,0,0">
-                  <Button Classes="primary" Content="Visit isuruhub.site" Click="Website_Click" />
+                  <Button Classes="primary" Content="Visit isuruhub.us" Click="Website_Click" />
                   <Button Content="Open README.md" Click="OpenReadme_Click" />
                 </WrapPanel>
               </StackPanel>

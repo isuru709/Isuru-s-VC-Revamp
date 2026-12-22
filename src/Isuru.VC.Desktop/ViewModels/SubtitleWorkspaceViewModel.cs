@@ -371,7 +371,7 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject
     {
         if (IsBusy) return;
         IsBusy = true;
-        workCts?.Cancel();
+        try { workCts?.Cancel(); workCts?.Dispose(); } catch { }
         workCts = new CancellationTokenSource();
         var token = workCts.Token;
 

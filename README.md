@@ -49,9 +49,14 @@ These are self-contained folder deployments (no .NET runtime required) and are e
   - Multi-provider search across **OpenSubtitles.com REST API v1**, **SubDL API v1**, and **Local/Offline folders**, with confidence ranking (hash, S/E, release group, language, HI/FPS) and secure API key storage (Windows DPAPI / Linux `0600` private file).
   - Safe subtitle download & ZIP extraction (zip-slip, zip-bomb, executable rejection, UTF-8/Sinhala/ASS preservation).
   - **Instant MKV Merge** (`-c copy`, multi-language tracks, Default/Forced flags, preserves chapters/audio/attachments), **Instant MP4 Merge** (`-c copy -c:s mov_text`), **Hard Burn-in** (font, size, outline, position), and **Subtitle Sync** (ms offset, FPS conversion, two-point stretch, optional `ffsubsync` audio alignment).
-- **05 Tools & Plugins**: Dependency health & update manager (`yt-dlp`, `ffmpeg`, `ffprobe`, `mpv`, `deno`, `ffsubsync`), staged `uosc` & `thumbfast` installer with atomic backup/rollback and `plugin-manifest.json`, and full **Hardware & Encoder Diagnostics** table (detected GPUs, probed encoders, 8-bit/10-bit status, exact unavailability reason, refresh/re-probe button, and export JSON/text report).
-- **06 Help**: Built-in encoder/profile/subtitle/mpv/shortcut guide, `Website` (`https://isuruhub.site`), `Open README.md`, and high-contrast Dark & Light themes.
+- **05 Tools & Plugins**: **FFmpeg Compatibility & Smart Updates** dashboard (unified paired FFmpeg + FFprobe resolution, official BtbN/Gyan/distro candidate ranking, staged synthetic-media validation, atomic activation/rollback, 6 update modes), dependency health & update manager (`yt-dlp`, `ffmpeg`, `ffprobe`, `mpv`, `deno`, `ffsubsync`), staged `uosc` & `thumbfast` installer with streaming byte limits, SHA-256 checks, backup/rollback, and full **Hardware & Encoder Diagnostics** table (multi-GPU device binding, 8/10/12-bit verification, exact failure classification & corrective actions).
+- **06 Help**: Built-in encoder/profile/subtitle/mpv/shortcut guide, `Website` ([https://isuruhub.us](https://isuruhub.us)), `Open README.md`, and high-contrast Dark & Light themes.
 
-## Audit & Validation Status
-See [docs/PARITY-AUDIT.md](docs/PARITY-AUDIT.md), [docs/TEST-RESULTS.md](docs/TEST-RESULTS.md), [docs/MIGRATION.md](docs/MIGRATION.md), and [docs/VALIDATION.md](docs/VALIDATION.md) for the full parity audit, GPU probe diagnostics, executed Linux X11 test results, and Windows/hardware manual test checklist.
+## Audit, Compatibility & Validation Documentation
+- [docs/FFMPEG-COMPATIBILITY.md](docs/FFMPEG-COMPATIBILITY.md) — Smart FFmpeg selection algorithm, trusted sources, staged testing & atomic rollback
+- [docs/GPU-TROUBLESHOOTING.md](docs/GPU-TROUBLESHOOTING.md) — Real multi-GPU probing, 8/10/12-bit filtering & failure troubleshooting
+- [docs/DEPENDENCY-UPDATES.md](docs/DEPENDENCY-UPDATES.md) — Safe Linux/Windows setup, updates, plugins & credential storage
+- [docs/PARITY-AUDIT.md](docs/PARITY-AUDIT.md) — Complete legacy feature parity & 48 encoder-profile audit
+- [docs/TEST-RESULTS.md](docs/TEST-RESULTS.md) & [docs/VALIDATION.md](docs/VALIDATION.md) — Executed Linux X11 test results & Windows/hardware manual checklist
+- [docs/MIGRATION.md](docs/MIGRATION.md) — Migration history & design notes
 
