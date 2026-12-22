@@ -18,7 +18,7 @@
       <StackPanel Spacing="12">
         <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="8">
           <StackPanel Spacing="2" MinWidth="280">
-            <TextBlock Classes="h2" Text="Private Application-Managed Dependencies" />
+            <TextBlock Classes="h2" Text="Managed &amp; Hybrid Dependencies" />
             <TextBlock Classes="muted" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
           </StackPanel>
           <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
@@ -27,6 +27,21 @@
             <Button Content="Open Private Tools Folder" Command="{Binding OpenPrivateToolsFolderCommand}" />
             <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" />
           </WrapPanel>
+        </WrapPanel>
+
+        <!-- Stage 2 & 10: Dependency Resolution Mode & Update All ffsubsync toggle -->
+        <WrapPanel Orientation="Horizontal" ItemSpacing="16" LineSpacing="8" VerticalAlignment="Center">
+          <StackPanel Spacing="4" MinWidth="260" MaxWidth="340">
+            <TextBlock Classes="label" Text="Dependency resolution mode" />
+            <ComboBox ItemsSource="{Binding DependencyModeOptions}"
+                      SelectedItem="{Binding SelectedDependencyMode}"
+                      IsEnabled="{Binding IsIdle}"
+                      HorizontalAlignment="Stretch" />
+          </StackPanel>
+          <CheckBox Content="Include ffsubsync in Update All (uses isolated Python venv)"
+                    IsChecked="{Binding IncludeFfsubsyncInUpdateAll}"
+                    IsEnabled="{Binding IsIdle}"
+                    VerticalAlignment="Bottom" />
         </WrapPanel>
 
         <!-- Progress bar during install / Update All -->
@@ -54,6 +69,7 @@
                     <WrapPanel Orientation="Horizontal" ItemSpacing="10" LineSpacing="2">
                       <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" />
                       <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding InstallSource}" Classes="muted" FontSize="11.5" VerticalAlignment="Center" />
                       <TextBlock Text="{Binding Version}" Classes="muted" FontSize="12" VerticalAlignment="Center" ToolTip.Tip="{Binding Location}" />
                     </WrapPanel>
                     <TextBlock Text="{Binding Location}" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Location}" />

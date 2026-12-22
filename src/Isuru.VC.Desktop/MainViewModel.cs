@@ -30,6 +30,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 {
     private readonly SecretStore secrets = new();
     private readonly DependencyOperationLock operationLock = new();
+    private readonly DependencyStateCoordinator stateCoordinator = new();
     private readonly FfmpegInstallationService ffmpegInstallService = new();
     private readonly FfmpegCandidateDiscoveryService ffmpegDiscoveryService = new();
     private readonly FfmpegValidationService ffmpegValidationService = new();
@@ -55,11 +56,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private UsableDeviceOption? selectedGpuDevice;
     public bool HasMultipleGpuDevices => AvailableGpuDevices.Count > 1;
+    public bool ShowGpuDeviceSelector => AvailableGpuDevices.Count > 0;
     [ObservableProperty] private int toolsSubTabIndex;
 
     public string[] Formats => EncodingPlan.Formats;
     public Resolution[] Resolutions => EncodingPlan.Resolutions;
     public Mode[] Modes => [Isuru.VC.Core.Mode.Compress, Isuru.VC.Core.Mode.Quality, Isuru.VC.Core.Mode.Fast];
+    public int[] BitDepthOptions => [8, 10, 12];
+    public EncodingProfileMode[] ProfileModeOptions => [EncodingProfileMode.LegacyOriginal, EncodingProfileMode.LegacyCompatible, EncodingProfileMode.ModernOptimized];
     public string[] DownloadTypes => ["Video + audio", "MP3 audio"];
     public string[] Qualities => ["Best available", "1080p", "720p", "480p"];
     public string PlatformBadge => OperatingSystem.IsWindows() ? "LOCAL • WINDOWS" : OperatingSystem.IsLinux() ? "LOCAL • LINUX" : "LOCAL • DESKTOP";
@@ -86,6 +90,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private bool preserveAspect = true;
     [ObservableProperty] private bool highBitDepth;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TenBitHint), nameof(ProfileCompatibilityWarning), nameof(HasProfileCompatibilityWarning))]
+    private int selectedBitDepth = 8;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProfileCompatibilityWarning), nameof(HasProfileCompatibilityWarning))]
+    private EncodingProfileMode selectedProfileMode = EncodingProfileMode.LegacyOriginal;
+
     [ObservableProperty] private string subtitle = "";
     [ObservableProperty] private string outputFolder = "";
     [ObservableProperty] private string customName = "";
@@ -170,6 +183,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         get
         {
             if (!IsVideo || Encoder == null || Encoder.Id == "libvvenc") return false;
+            if (SelectedGpuDevice != null && Encoder.Family != "cpu")
+                return SelectedGpuDevice.Supports10Bit;
             var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == Encoder.Id);
             return cap != null && cap.Supports10Bit;
         }
@@ -183,6 +198,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (Encoder == null) return "Waiting for encoder verification…";
             var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == Encoder.Id);
             if (cap == null) return "10-bit capability not verified yet.";
+            if (SelectedGpuDevice != null && Encoder.Family != "cpu")
+            {
+                if (SelectedGpuDevice.Supports10Bit)
+                    return $"Enable 10-bit encoding (verified on {SelectedGpuDevice.Vendor} {Path.GetFileName(SelectedGpuDevice.DeviceId)})";
+                var alt10 = cap.UsableDevices?.FirstOrDefault(d => d.Supports10Bit);
+                return alt10 != null
+                    ? $"10-bit not supported on {SelectedGpuDevice.Vendor} ({Path.GetFileName(SelectedGpuDevice.DeviceId)}) — 8-bit only (switch GPU device to {alt10.Vendor} for 10-bit)"
+                    : $"10-bit encoding is not supported on {SelectedGpuDevice.Vendor} (8-bit only)";
+            }
             return cap.Supports10Bit
                 ? "Enable 10-bit encoding (verified supported on this encoder)"
                 : "10-bit encoding is not supported by this verified encoder (8-bit only)";
@@ -210,6 +234,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ? $"Using local cookies file: {Path.GetFileName(Cookies)} (never persisted)"
         : "No cookies selected (public media only)";
 
+    public string? ProfileCompatibilityWarning => Encoder == null
+        ? null
+        : verifiedCapabilities.FirstOrDefault(c => c.EncoderId == Encoder.Id)?.ProfileCompatibilityWarning;
+    public bool HasProfileCompatibilityWarning => !string.IsNullOrWhiteSpace(ProfileCompatibilityWarning);
+
     private CancellationTokenSource? conversionCts, downloadCts;
     private RunningJob? converter;
     private bool pauseRequested;
@@ -219,6 +248,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private bool loadingSettings;
     private string currentTheme = "Dark";
     private string savedPreferredEncoderId = "libx264";
+    private string? savedPreferredDeviceId;
     private IReadOnlyList<EncoderCapability> verifiedCapabilities = [];
     private HardwareProbeReport? pendingReportWhileConverting;
 
@@ -233,7 +263,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Hardware = new HardwareDiagnosticsViewModel(capabilityService, AddLog, s => Status = s);
         Player = new PlayerViewModel(mpvController, mpvConfig, () => Cookies.Trim(), AddLog, s => Status = s, SaveSettings);
         Subtitles = new SubtitleWorkspaceViewModel(secrets, () => Player, () => LastCompletedDownloadPath, () => Options(), AddLog, s => Status = s, SaveSettings);
-        Plugins = new PluginManagerViewModel(dependencyService, managedInstaller, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning || operationLock.HasActiveMediaJobs, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+        Plugins = new PluginManagerViewModel(dependencyService, managedInstaller, mpvPluginManager, mpvConfig, stateCoordinator, () => Player.IsPlayerRunning || operationLock.HasActiveMediaJobs, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), SaveSettings, AddLog, s => Status = s);
         Plugins.RequestOpenFfmpegCompatibility += () =>
         {
             SelectedTabIndex = 4; // 05 Tools & Plugins
@@ -243,13 +273,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ffmpegInstallService, ffmpegDiscoveryService, ffmpegValidationService, ffmpegUpdateService, ffmpegRollbackService,
             async () =>
             {
-                await Hardware.ScanAsync(forceRefresh: true);
-                await Plugins.RefreshDependencies();
+                stateCoordinator.NotifyChanged("FFmpeg installation updated", requiresHardwareReload: true, "ffmpeg", "ffprobe");
+                await ReloadMediaEngineAsync(stateCoordinator.CurrentSequence, forceHardwareRescan: true);
             },
             AddLog, s => Status = s);
 
+        stateCoordinator.DependencyChanged += OnDependencyStateChanged;
         Hardware.ReportUpdated += OnHardwareReportUpdated;
-        AvailableGpuDevices.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasMultipleGpuDevices));
+        AvailableGpuDevices.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(HasMultipleGpuDevices));
+            OnPropertyChanged(nameof(ShowGpuDeviceSelector));
+        };
 
         // Cross-tab workflow bindings (Stage 9)
         Player.RequestSearchSubtitlesForVideo += video =>
@@ -321,10 +356,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (EncodingPlan.Formats.Contains(s.Format)) Format = s.Format;
             // Remember preferred encoder ID, but NEVER force unverified encoders into the dropdown before probing.
             savedPreferredEncoderId = s.EncoderId;
+            savedPreferredDeviceId = s.PreferredHardwareDeviceId;
             if (EncodingPlan.Resolutions.FirstOrDefault(r => r.Label == s.ResolutionLabel) is { } res) Resolution = res;
             Mode = s.Mode;
             PreserveAspect = s.PreserveAspect;
-            HighBitDepth = s.HighBitDepth;
+            SelectedBitDepth = s.BitDepth is 8 or 10 or 12 ? s.BitDepth : (s.HighBitDepth ? 10 : 8);
+            HighBitDepth = SelectedBitDepth >= 10;
+            SelectedProfileMode = s.ProfileMode;
             OutputFolder = s.OutputFolder;
             if (DownloadTypes.Contains(s.DownloadType)) DownloadType = s.DownloadType;
             if (Qualities.Contains(s.Quality)) Quality = s.Quality;
@@ -335,6 +373,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Fragments = Math.Clamp(s.Fragments, 1, 16);
             DesktopNotifications = s.DesktopNotifications;
 
+            Plugins.ApplySettings(s);
             Player.ApplySettings(s);
             Subtitles.ApplySettings(s);
         }
@@ -355,7 +394,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ResolutionLabel = Resolution?.Label ?? EncodingPlan.Resolutions[0].Label,
             Mode = Mode,
             PreserveAspect = PreserveAspect,
-            HighBitDepth = HighBitDepth,
+            HighBitDepth = SelectedBitDepth >= 10,
+            BitDepth = SelectedBitDepth,
+            ProfileMode = SelectedProfileMode,
+            PreferredHardwareDeviceId = SelectedGpuDevice?.DeviceId ?? savedPreferredDeviceId,
+            DependencyMode = ManagedToolRegistry.Default.ResolutionMode,
+            IncludeFfsubsyncInUpdateAll = Plugins.IncludeFfsubsyncInUpdateAll,
             OutputFolder = OutputFolder,
             DownloadType = DownloadType,
             Quality = Quality,
@@ -383,8 +427,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (value != null)
         {
             savedPreferredEncoderId = value.Id;
-            if (HighBitDepth && !CanToggle10Bit && value.Id != "libvvenc")
-                HighBitDepth = false;
+            if (value.Id == "libvvenc" && SelectedBitDepth != 10)
+            {
+                SelectedBitDepth = 10;
+            }
+            else if (SelectedBitDepth >= 10 && !CanToggle10Bit && value.Id != "libvvenc")
+            {
+                SelectedBitDepth = 8;
+            }
             RefreshAvailableGpuDevicesForEncoder(value);
         }
         else
@@ -392,31 +442,97 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AvailableGpuDevices.Clear();
             SelectedGpuDevice = null;
         }
+        OnPropertyChanged(nameof(ProfileCompatibilityWarning));
+        OnPropertyChanged(nameof(HasProfileCompatibilityWarning));
+        SaveSettings();
+    }
+
+    partial void OnSelectedGpuDeviceChanged(UsableDeviceOption? value)
+    {
+        if (value != null && !string.IsNullOrWhiteSpace(value.DeviceId))
+            savedPreferredDeviceId = value.DeviceId;
+        OnPropertyChanged(nameof(CanToggle10Bit));
+        OnPropertyChanged(nameof(TenBitHint));
         SaveSettings();
     }
 
     private void RefreshAvailableGpuDevicesForEncoder(Encoder enc)
     {
-        var prevId = SelectedGpuDevice?.DeviceId;
+        var prevId = SelectedGpuDevice?.DeviceId ?? savedPreferredDeviceId;
         AvailableGpuDevices.Clear();
         var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == enc.Id && c.IsUsable);
         if (cap?.UsableDevices is { Count: > 0 } devices && enc.Family != "cpu")
         {
-            foreach (var d in devices) AvailableGpuDevices.Add(d);
-            SelectedGpuDevice = AvailableGpuDevices.FirstOrDefault(d => d.DeviceId == prevId) ?? AvailableGpuDevices[0];
+            // Stage 8: Filter devices strictly by requested bit depth so a GPU that only supports 8-bit
+            // (e.g., AMD Polaris12 HEVC VAAPI) is never selected when 10-bit is requested!
+            var eligible = devices.Where(d =>
+                SelectedBitDepth == 12 ? d.Supports12Bit
+                : SelectedBitDepth == 10 ? d.Supports10Bit
+                : d.Supports8Bit).ToList();
+
+            foreach (var d in eligible) AvailableGpuDevices.Add(d);
+            SelectedGpuDevice = AvailableGpuDevices.FirstOrDefault(d => d.DeviceId == prevId) ?? AvailableGpuDevices.FirstOrDefault();
         }
         else
         {
             SelectedGpuDevice = null;
         }
         OnPropertyChanged(nameof(HasMultipleGpuDevices));
+        OnPropertyChanged(nameof(ShowGpuDeviceSelector));
     }
 
     partial void OnHighBitDepthChanged(bool value)
     {
-        if (!IsConverting && verifiedCapabilities.Count > 0)
+        var desired = value ? (SelectedBitDepth >= 10 ? SelectedBitDepth : 10) : 8;
+        if (SelectedBitDepth != desired)
+            SelectedBitDepth = desired;
+        else if (!IsConverting && verifiedCapabilities.Count > 0)
             RebuildVerifiedEncoderDropdown(notifyIfFallback: false);
         SaveSettings();
+    }
+
+    partial void OnSelectedBitDepthChanged(int value)
+    {
+        bool wantHigh = value >= 10;
+        if (HighBitDepth != wantHigh) HighBitDepth = wantHigh;
+        if (!IsConverting && verifiedCapabilities.Count > 0)
+        {
+            RebuildVerifiedEncoderDropdown(notifyIfFallback: false);
+            if (Encoder != null) RefreshAvailableGpuDevicesForEncoder(Encoder);
+        }
+        SaveSettings();
+    }
+
+    partial void OnSelectedProfileModeChanged(EncodingProfileMode value) => SaveSettings();
+
+    private void OnDependencyStateChanged(DependencyChangedEvent evt)
+    {
+        _ = ReloadMediaEngineAsync(evt.Sequence, evt.RequiresHardwareReload);
+    }
+
+    private async Task ReloadMediaEngineAsync(long observedSequence, bool forceHardwareRescan)
+    {
+        try
+        {
+            ffmpegInstallService.InvalidateCache();
+            if (forceHardwareRescan) capabilityService.InvalidateCache();
+
+            await FfmpegCompatibility.InitializeAsync();
+            if (!stateCoordinator.IsCurrent(observedSequence)) return;
+
+            if (forceHardwareRescan)
+            {
+                await Hardware.ScanAsync(forceRefresh: true);
+                if (!stateCoordinator.IsCurrent(observedSequence)) return;
+            }
+
+            await Plugins.RefreshDependenciesAsync(preserveStatusMessage: true);
+            await Subtitles.RefreshProviderStatusesAsync();
+        }
+        catch (Exception ex)
+        {
+            AddLog("Media engine reload error: " + ex.Message);
+        }
     }
 
     partial void OnResolutionChanged(Resolution value) => SaveSettings();
@@ -453,13 +569,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void RebuildVerifiedEncoderDropdown(bool notifyIfFallback)
     {
         var previousId = Encoder?.Id ?? savedPreferredEncoderId;
-        var usable = EncoderCapabilityService.FilterUsableEncoders(verifiedCapabilities, Format, require10Bit: HighBitDepth);
+        // Stage 8: Use explicit SelectedBitDepth (8/10/12) and keep mandatory-10-bit VVC selectable in 8-bit MP4 mode
+        // (selecting libvvenc switches SelectedBitDepth to 10 automatically).
+        var usable = EncoderCapabilityService.FilterUsableEncoders(
+            verifiedCapabilities, Format,
+            requiredBitDepth: SelectedBitDepth,
+            includeMandatory10BitIn8BitMode: true);
 
-        // If 10-bit filter eliminated everything, keep compatible 8-bit verified encoders and uncheck 10-bit.
-        if (usable.Count == 0 && HighBitDepth)
+        // If 10-bit or 12-bit filter eliminated everything, fall back cleanly to 8-bit verified encoders.
+        if (usable.Count == 0 && SelectedBitDepth > 8)
         {
-            HighBitDepth = false;
-            usable = EncoderCapabilityService.FilterUsableEncoders(verifiedCapabilities, Format, require10Bit: false);
+            SelectedBitDepth = 8;
+            usable = EncoderCapabilityService.FilterUsableEncoders(
+                verifiedCapabilities, Format,
+                requiredBitDepth: 8,
+                includeMandatory10BitIn8BitMode: true);
         }
 
         Encoders.Clear();
@@ -733,11 +857,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Resolution ?? EncodingPlan.Resolutions[0],
             string.IsNullOrWhiteSpace(Subtitle) ? null : Path.GetFullPath(Subtitle.Trim()),
             PreserveAspect,
-            HighBitDepth,
+            SelectedBitDepth >= 10,
             vaapiDev,
             null,
-            HighBitDepth ? 10 : 8,
-            hwDeviceId);
+            enc.Id == "libvvenc" ? 10 : SelectedBitDepth,
+            hwDeviceId,
+            SelectedProfileMode,
+            VaapiUseCqp: SelectedGpuDevice?.SupportsCqp ?? true);
     }
 
     [RelayCommand]
@@ -788,10 +914,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 item.Detail = "";
             }
 
-            // Keep pre-conversion probe as an additional verification of the exact selected settings on the pinned binary.
-            ConversionStatus = "Verifying selected encoder settings…";
-            var verifiedDev = await Tools.Probe(o, token, pinned);
-            if (verifiedDev != null) o = o with { VaapiDevice = verifiedDev };
+            // Stage 5: Preflight tests exact selected profile (LegacyOriginal preferred) and returns the exact verified options used for conversion!
+            ConversionStatus = "Verifying selected encoder & profile settings…";
+            var verifiedPlan = await Tools.ProbeAndResolveOptionsAsync(o, token, pinned);
+            o = verifiedPlan.ResolvedOptions;
+            if (!string.IsNullOrWhiteSpace(verifiedPlan.FallbackNote))
+            {
+                AddLog(verifiedPlan.FallbackNote);
+                Status = verifiedPlan.FallbackNote;
+            }
 
             foreach (var item in items)
             {

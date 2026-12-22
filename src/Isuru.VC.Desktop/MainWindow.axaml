@@ -3,6 +3,7 @@
         xmlns:views="clr-namespace:Isuru.VC.Desktop.Views"
         x:Class="Isuru.VC.Desktop.MainWindow"
         Title="Isuru's VC · Media Studio"
+        Icon="avares://Isuru.VC.Desktop/Assets/app.ico"
         Width="1240" Height="840"
         MinWidth="860" MinHeight="640"
         WindowStartupLocation="CenterScreen">
@@ -18,19 +19,25 @@
             CornerRadius="13"
             Padding="20,14">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
-        <StackPanel Spacing="2" VerticalAlignment="Center">
-          <TextBlock Text="ISURU / MEDIA STUDIO"
-                     Foreground="{DynamicResource HeaderAccentBrush}"
-                     FontSize="11.5"
-                     FontWeight="Bold"
-                     LetterSpacing="1" />
-          <TextBlock Text="Isuru's VC"
-                     FontSize="26"
-                     FontWeight="Bold"
-                     Foreground="{DynamicResource HeaderTitleBrush}" />
-          <TextBlock Text="Convert · compress · download · subtitles · play"
-                     FontSize="12.5"
-                     Foreground="{DynamicResource HeaderSubtitleBrush}" />
+        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+          <Image Source="avares://Isuru.VC.Desktop/Assets/app.png"
+                 Width="44" Height="44"
+                 VerticalAlignment="Center"
+                 Stretch="Uniform" />
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="ISURU / MEDIA STUDIO"
+                       Foreground="{DynamicResource HeaderAccentBrush}"
+                       FontSize="11.5"
+                       FontWeight="Bold"
+                       LetterSpacing="1" />
+            <TextBlock Text="Isuru's VC"
+                       FontSize="26"
+                       FontWeight="Bold"
+                       Foreground="{DynamicResource HeaderTitleBrush}" />
+            <TextBlock Text="Convert · compress · download · subtitles · play"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource HeaderSubtitleBrush}" />
+          </StackPanel>
         </StackPanel>
 
         <WrapPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
@@ -179,12 +186,16 @@
                     <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Encoders}" SelectedItem="{Binding Encoder}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" PlaceholderText="Verifying encoders…" />
                   </Grid>
 
-                  <TextBlock Classes="muted" FontSize="12" Text="{Binding EncoderDetectionNotice}" />
+                  <TextBlock Classes="muted" FontSize="12" Text="{Binding EncoderDetectionNotice}" TextWrapping="Wrap" />
 
-                  <StackPanel Spacing="4" IsVisible="{Binding HasMultipleGpuDevices}" IsEnabled="{Binding IsVideo}">
-                    <TextBlock Classes="label" Text="GPU device (multiple verified devices)" />
+                  <StackPanel Spacing="4" IsVisible="{Binding ShowGpuDeviceSelector}" IsEnabled="{Binding IsVideo}">
+                    <TextBlock Classes="label" Text="GPU device (verified physical or runtime device)" />
                     <ComboBox ItemsSource="{Binding AvailableGpuDevices}" SelectedItem="{Binding SelectedGpuDevice}" HorizontalAlignment="Stretch" />
                   </StackPanel>
+
+                  <Border Classes="subtle" Padding="8,6" IsVisible="{Binding HasProfileCompatibilityWarning}">
+                    <TextBlock Classes="muted" FontSize="11.5" Text="{Binding ProfileCompatibilityWarning}" TextWrapping="Wrap" />
+                  </Border>
 
                   <!-- Inline compatibility warning banner -->
                   <Border Classes="warning" IsVisible="{Binding HasCompatibilityWarning}">
@@ -203,9 +214,16 @@
 
                   <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
                     <TextBlock Classes="label" Text="Resolution" />
-                    <TextBlock Grid.Column="1" Classes="label" Text="Encoding profile" />
+                    <TextBlock Grid.Column="1" Classes="label" Text="Encoding mode" />
                     <ComboBox Grid.Row="1" ItemsSource="{Binding Resolutions}" SelectedItem="{Binding Resolution}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" />
                     <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" HorizontalAlignment="Stretch" />
+                  </Grid>
+
+                  <Grid ColumnDefinitions="*,1.4*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4" IsEnabled="{Binding IsVideo}">
+                    <TextBlock Classes="label" Text="Bit depth (bits)" />
+                    <TextBlock Grid.Column="1" Classes="label" Text="Preset profile" />
+                    <ComboBox Grid.Row="1" ItemsSource="{Binding BitDepthOptions}" SelectedItem="{Binding SelectedBitDepth}" HorizontalAlignment="Stretch" />
+                    <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding ProfileModeOptions}" SelectedItem="{Binding SelectedProfileMode}" HorizontalAlignment="Stretch" />
                   </Grid>
 
                   <TextBlock Classes="muted" Text="{Binding ModeSummary}" />

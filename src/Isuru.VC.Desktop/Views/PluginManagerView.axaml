@@ -24,8 +24,8 @@
               <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
                          Text="Adds modern timeline, searchable track menus, playback speed controls, and OpenSubtitles menu (Alt+S). Automatically falls back to built-in OSC if disabled." />
               <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
-                <Button Classes="primary" Content="Install / Update uosc" Command="{Binding InstallOrUpdateUoscCommand}" IsEnabled="{Binding IsIdle}" />
-                <Button Content="Enable / Disable" Command="{Binding ToggleUoscEnabledCommand}" IsEnabled="{Binding IsUoscInstalled}" />
+                <Button Classes="primary" Content="{Binding UoscActionLabel}" Command="{Binding InstallOrUpdateUoscCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="{Binding UoscToggleLabel}" Command="{Binding ToggleUoscEnabledCommand}" IsEnabled="{Binding IsUoscInstalled}" />
                 <Button Classes="danger" Content="Uninstall" Command="{Binding UninstallUoscCommand}" IsEnabled="{Binding IsUoscInstalled}" />
               </WrapPanel>
             </StackPanel>
@@ -38,8 +38,8 @@
               <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
                          Text="Lightweight on-demand seekbar preview thumbnails integrated seamlessly with uosc. Preserves your disabled preference across updates." />
               <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
-                <Button Classes="primary" Content="Install / Update thumbfast" Command="{Binding InstallOrUpdateThumbfastCommand}" IsEnabled="{Binding IsIdle}" />
-                <Button Content="Enable / Disable" Command="{Binding ToggleThumbfastEnabledCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
+                <Button Classes="primary" Content="{Binding ThumbfastActionLabel}" Command="{Binding InstallOrUpdateThumbfastCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="{Binding ThumbfastToggleLabel}" Command="{Binding ToggleThumbfastEnabledCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
                 <Button Classes="danger" Content="Uninstall" Command="{Binding UninstallThumbfastCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
               </WrapPanel>
             </StackPanel>

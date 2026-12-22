@@ -20,7 +20,10 @@ public sealed record DependencyInfo(
     ManagedToolStatus ToolStatus = ManagedToolStatus.Missing,
     bool HasRollback = false,
     string PrimaryActionLabel = "Install",
-    bool ManagedByFfmpegCompat = false);
+    bool ManagedByFfmpegCompat = false,
+    ToolInstallSource ActiveSource = ToolInstallSource.Missing,
+    string? AlternativeLocation = null,
+    string? FallbackReason = null);
 
 public sealed class DependencyUpdateService
 {
@@ -73,7 +76,8 @@ public sealed class DependencyUpdateService
 
         string statusText = res.Status switch
         {
-            ManagedToolStatus.Installed => "Installed",
+            ManagedToolStatus.Installed when res.ActiveSource == ToolInstallSource.System => "Verified (System fallback)",
+            ManagedToolStatus.Installed => "Verified (Private)",
             ManagedToolStatus.Broken => "Broken",
             ManagedToolStatus.Outdated => "Update available",
             _ => isOptional ? "Missing (Optional)" : "Missing"
@@ -84,28 +88,45 @@ public sealed class DependencyUpdateService
             ManagedToolStatus.Missing => "Install",
             ManagedToolStatus.Broken => "Repair",
             ManagedToolStatus.Outdated => "Update",
-            _ => "Check Update"
+            _ => "Update"
         };
 
-        string guidance = isFfmpegPair
-            ? "Managed exclusively in the FFmpeg Compatibility sub-tab (excluded from Update All)."
-            : res.ErrorMessage ?? "Private application-managed tool (isolated from system PATH).";
+        string sourceLabel = res.ActiveSource switch
+        {
+            ToolInstallSource.Private => "Private (app-managed)",
+            ToolInstallSource.System => "System (" + (res.ExecutablePath != null ? DetectInstallSource(res.ToolId, res.ExecutablePath) : "OS") + ")",
+            ToolInstallSource.Custom => "Custom import",
+            _ => "Not installed"
+        };
+
+        var guidanceParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(res.FallbackReason))
+            guidanceParts.Add(res.FallbackReason);
+        if (!string.IsNullOrWhiteSpace(res.AlternativePath))
+            guidanceParts.Add($"Alternative ({res.AlternativeSource}): {res.AlternativePath}");
+        if (isFfmpegPair)
+            guidanceParts.Add("Managed in FFmpeg Compatibility (excluded from Update All).");
+        else if (guidanceParts.Count == 0)
+            guidanceParts.Add(res.ErrorMessage ?? $"Mode: {registry.ResolutionMode}");
 
         return new DependencyInfo(
             res.ToolId,
             res.DisplayName,
             res.Status == ManagedToolStatus.Installed,
             res.Version,
-            res.Status == ManagedToolStatus.Missing ? "Not installed" : "Private app-managed",
+            sourceLabel,
             res.ExecutablePath ?? res.InstallDirectory,
             null,
             statusText,
             !isFfmpegPair,
-            guidance,
+            string.Join(" • ", guidanceParts),
             res.Status,
             res.HasRollback,
             actionLabel,
-            isFfmpegPair);
+            isFfmpegPair,
+            res.ActiveSource,
+            res.AlternativePath,
+            res.FallbackReason);
     }
 
     public Task<DependencyInfo> InspectToolAsync(string toolName, CancellationToken token = default)
@@ -205,16 +226,24 @@ public sealed class DependencyUpdateService
         {
             return new DependencyInfo(
                 pluginId, displayName, false, "Not installed", "Managed plugin", null, null,
-                "Optional • Not installed", true, "Install from official GitHub release via Plugin Manager.");
+                "Optional • Not installed", true, "Install from official GitHub release via Plugin Manager.",
+                ManagedToolStatus.Missing, HasRollback: false, PrimaryActionLabel: "Install",
+                ManagedByFfmpegCompat: false, ActiveSource: ToolInstallSource.Missing);
         }
 
+        bool needsRepair = entry.Enabled && !active;
         var status = entry.Enabled
             ? (active ? "Installed & enabled" : "Installed (files missing — click Repair)")
             : "Installed (disabled)";
 
         return new DependencyInfo(
-            pluginId, displayName, true, entry.Version, "Managed plugin", entry.InstallPath, null,
-            status, true, "Managed inside Isuru's VC mpv-config directory.");
+            pluginId, displayName, !needsRepair, entry.Version, "Managed plugin (private)", entry.InstallPath, null,
+            status, true, "Managed inside Isuru's VC mpv-config directory.",
+            needsRepair ? ManagedToolStatus.Broken : ManagedToolStatus.Installed,
+            HasRollback: false,
+            PrimaryActionLabel: needsRepair ? "Repair" : "Update",
+            ManagedByFfmpegCompat: false,
+            ActiveSource: ToolInstallSource.Private);
     }
 
     public async Task<(bool Ok, string Message)> CheckMpvUpdateAsync(bool isPlayerRunning, CancellationToken token = default)

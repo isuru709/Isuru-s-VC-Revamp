@@ -28,32 +28,36 @@ public static class Tools
     }
 
     /// <summary>
-    /// Strict unified resolver:
+    /// Unified hybrid resolver:
     /// - Managed media applications (ffmpeg, ffprobe, yt-dlp, deno, mpv, python, ffsubsync)
-    ///   are resolved EXCLUSIVELY from the private ManagedToolRegistry (NEVER system PATH).
+    ///   resolve through ManagedToolRegistry.Default according to DependencyResolutionMode
+    ///   (HybridAutomatic default, PrivateOnly, or SystemPreferred).
     /// - Legitimate OS diagnostic/platform utilities (nvidia-smi, lspci, vainfo, tar, etc.)
-    ///   are resolved through SystemUtilityResolver.
+    ///   resolve through SystemUtilityResolver.
     /// </summary>
     public static string? Find(string name)
     {
         if (ManagedToolRegistry.TryParseManagedTool(name, out var managedTool))
         {
+            var reg = ManagedToolRegistry.Default;
+            bool privateOnly = reg.ResolutionMode == DependencyResolutionMode.PrivateOnly;
+
             if (managedTool == ManagedMediaTool.Ffmpeg)
             {
                 var pinned = GetActiveFfmpegInstallation();
                 if (pinned != null && File.Exists(pinned.FfmpegPath) &&
-                    ManagedToolRegistry.IsInsideRoot(pinned.FfmpegPath, ManagedToolRegistry.Default.AppDataRoot))
+                    (!privateOnly || ManagedToolRegistry.IsInsideRoot(pinned.FfmpegPath, reg.AppDataRoot)))
                     return pinned.FfmpegPath;
             }
             else if (managedTool == ManagedMediaTool.Ffprobe)
             {
                 var pinned = GetActiveFfmpegInstallation();
                 if (pinned != null && File.Exists(pinned.FfprobePath) &&
-                    ManagedToolRegistry.IsInsideRoot(pinned.FfprobePath, ManagedToolRegistry.Default.AppDataRoot))
+                    (!privateOnly || ManagedToolRegistry.IsInsideRoot(pinned.FfprobePath, reg.AppDataRoot)))
                     return pinned.FfprobePath;
             }
 
-            return ManagedToolRegistry.Default.FindPrivateExecutable(managedTool);
+            return reg.FindExecutable(managedTool);
         }
 
         if (SystemUtilityResolver.IsAllowedSystemUtility(name))
@@ -67,7 +71,7 @@ public static class Tools
         var path = Find(name);
         if (path != null) return path;
         if (ManagedToolRegistry.TryParseManagedTool(name, out var tool))
-            throw new InvalidOperationException($"Private {ManagedToolRegistry.DisplayName(tool)} is not installed. Open '05 Tools & Plugins' to install it.");
+            throw new InvalidOperationException($"{ManagedToolRegistry.DisplayName(tool)} is not installed or unavailable ({ManagedToolRegistry.Default.ResolutionMode}). Open '05 Tools & Plugins' to install it.");
         throw new InvalidOperationException($"Required utility '{name}' not found.");
     }
 
@@ -76,7 +80,13 @@ public static class Tools
         (u.Scheme == "http" || u.Scheme == "https") &&
         !string.IsNullOrEmpty(u.Host);
 
-    public static ProcessStartInfo StartInfo(string exe, IEnumerable<string> args, string? cwd = null, bool applyPrivateChildEnv = false)
+    public static ProcessStartInfo StartInfo(
+        string exe,
+        IEnumerable<string> args,
+        string? cwd = null,
+        bool applyPrivateChildEnv = false,
+        string? explicitFfmpegPath = null,
+        string? explicitFfprobePath = null)
     {
         var s = new ProcessStartInfo(exe)
         {
@@ -88,9 +98,11 @@ public static class Tools
         if (cwd != null) s.WorkingDirectory = cwd;
         foreach (var a in args) s.ArgumentList.Add(a);
 
-        // Automatically isolate child-process PATH/env when launching private managed media applications
-        if (applyPrivateChildEnv || ManagedToolRegistry.IsInsideRoot(exe, ManagedToolRegistry.Default.AppDataRoot))
-            ManagedToolRegistry.Default.ConfigureChildProcessEnvironment(s);
+        // Configure safe per-process child environment when launching private or managed media tools
+        var exeName = Path.GetFileNameWithoutExtension(exe);
+        bool isMediaExe = ManagedToolRegistry.TryParseManagedTool(exeName, out _);
+        if (applyPrivateChildEnv || isMediaExe || ManagedToolRegistry.IsInsideRoot(exe, ManagedToolRegistry.Default.AppDataRoot))
+            ManagedToolRegistry.Default.ConfigureChildProcessEnvironment(s, explicitFfmpegPath, explicitFfprobePath);
 
         return s;
     }
@@ -164,12 +176,12 @@ public static class Tools
         }
     }
 
-    public static async Task<string?> FindWorkingVaapiDevice(Encoder encoder, Mode mode, bool highBitDepth, CancellationToken token, FfmpegInstallation? installation = null)
+    public static async Task<string?> FindWorkingVaapiDevice(Encoder encoder, Mode mode, bool highBitDepth, CancellationToken token, FfmpegInstallation? installation = null, bool useCqp = true)
     {
         if (!OperatingSystem.IsLinux() || encoder.Family != "vaapi") return null;
         var ffmpeg = installation?.FfmpegPath ?? Require("ffmpeg");
         var uploadFmt = EncodingPlan.VaapiUploadFormat(encoder, highBitDepth);
-        var preset = EncodingPlan.Preset(encoder, mode, highBitDepth);
+        var preset = EncodingPlan.VaapiPresetWithRateControl(encoder, mode, useCqp);
         foreach (var dev in VaapiRenderNodes())
         {
             token.ThrowIfCancellationRequested();
@@ -210,10 +222,13 @@ public static class Tools
             using var cVa = CancellationTokenSource.CreateLinkedTokenSource(token);
             cVa.CancelAfter(TimeSpan.FromSeconds(20));
             var uploadFmt = EncodingPlan.VaapiUploadFormat(o.Encoder, bitDepth >= 10);
+            var vaapiPreset = o.VaapiUseCqp
+                ? EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth, o.ProfileMode)
+                : EncodingPlan.VaapiPresetWithRateControl(o.Encoder, o.Mode, useCqp: false);
             try
             {
                 await CaptureExecutable(ffmpeg, "ffmpeg",
-                    ["-hide_banner", "-v", "error", "-vaapi_device", dev, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", "-vf", $"format={uploadFmt},hwupload", ..EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth), "-f", "null", "-"],
+                    ["-hide_banner", "-v", "error", "-vaapi_device", dev, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", "-vf", $"format={uploadFmt},hwupload", ..vaapiPreset, "-f", "null", "-"],
                     cVa.Token);
                 return dev;
             }
@@ -225,17 +240,83 @@ public static class Tools
 
         using var c = CancellationTokenSource.CreateLinkedTokenSource(token);
         c.CancelAfter(TimeSpan.FromSeconds(30));
+        var initArgs = EncodingPlan.BuildHardwareInitArgs(o.Encoder, o.VaapiDevice, o.HardwareDeviceId);
         var extraDeviceArgs = EncodingPlan.BuildHardwareDeviceProbeArgs(o.Encoder, o.HardwareDeviceId);
+        // Confirmed Bug B fix: preflight MUST execute the exact same o.ProfileMode and hardware device init as real conversion!
+        var presetArgs = EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth, o.ProfileMode);
         try
         {
             await CaptureExecutable(ffmpeg, "ffmpeg",
-                ["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", ..EncodingPlan.Preset(o.Encoder, o.Mode, bitDepth), ..extraDeviceArgs, "-f", "null", "-"],
+                ["-hide_banner", "-v", "error", ..initArgs, "-f", "lavfi", "-i", "color=size=320x240:rate=25", "-frames:v", "3", ..presetArgs, ..extraDeviceArgs, "-f", "null", "-"],
                 c.Token);
             return null;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             throw new InvalidOperationException("Encoder probe timed out. Try a software encoder.");
+        }
+    }
+
+    public sealed record VerifiedConversionPlan(
+        ConversionOptions ResolvedOptions,
+        string? VerifiedDevice,
+        bool UsedCompatibilityFallback,
+        string? FallbackNote);
+
+    /// <summary>
+    /// Stage 5 required argument resolution strategy:
+    /// 1. Executes the selected profile (preferring exact LegacyOriginal when requested).
+    /// 2. If successful, returns those exact options UNCHANGED.
+    /// 3. If LegacyOriginal fails, captures the real FFmpeg error and tests documented LegacyCompatible fallback.
+    /// 4. For VAAPI, if CQP fails on a working device, tests minimal/auto VAAPI rate control before failing.
+    /// Preflight and actual conversion always execute the exact same ResolvedOptions.
+    /// </summary>
+    public static async Task<VerifiedConversionPlan> ProbeAndResolveOptionsAsync(
+        ConversionOptions o,
+        CancellationToken token,
+        FfmpegInstallation? installation = null)
+    {
+        if (o.Format == "mp3")
+            return new VerifiedConversionPlan(o, null, false, null);
+
+        try
+        {
+            var dev = await Probe(o, token, installation);
+            var resolved = dev != null && o.Encoder.Family == "vaapi" ? o with { VaapiDevice = dev } : o;
+            return new VerifiedConversionPlan(resolved, dev ?? o.HardwareDeviceId, false, null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception primaryEx)
+        {
+            if (o.Encoder.Family == "vaapi" && o.VaapiUseCqp)
+            {
+                var minVaapi = o with { VaapiUseCqp = false };
+                try
+                {
+                    var dev = await Probe(minVaapi, token, installation);
+                    var resolved = dev != null ? minVaapi with { VaapiDevice = dev } : minVaapi;
+                    return new VerifiedConversionPlan(resolved, dev, true,
+                        $"VAAPI CQP failed ({primaryEx.Message}); using verified default VAAPI rate control.");
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch { throw primaryEx; }
+            }
+
+            if (o.ProfileMode == EncodingProfileMode.LegacyOriginal)
+            {
+                var compat = o with { ProfileMode = EncodingProfileMode.LegacyCompatible };
+                try
+                {
+                    var dev = await Probe(compat, token, installation);
+                    var resolved = dev != null && compat.Encoder.Family == "vaapi" ? compat with { VaapiDevice = dev } : compat;
+                    return new VerifiedConversionPlan(resolved, dev ?? compat.HardwareDeviceId, true,
+                        $"Legacy Original failed ({primaryEx.Message}); verified Legacy Compatible fallback applied.");
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch { throw primaryEx; }
+            }
+
+            throw;
         }
     }
 

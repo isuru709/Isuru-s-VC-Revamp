@@ -40,9 +40,19 @@ public sealed record UsableDeviceOption(
     string Vendor,
     bool Supports8Bit,
     bool Supports10Bit,
-    bool Supports12Bit = false)
+    bool Supports12Bit = false,
+    bool SupportsCqp = true)
 {
-    public override string ToString() => $"{Vendor} • {DeviceName} ({DeviceId})";
+    public override string ToString()
+    {
+        var depth = Supports10Bit ? "8/10-bit" : "8-bit";
+        var idTag = DeviceId.Equals("auto", StringComparison.OrdinalIgnoreCase)
+            ? "Automatic"
+            : DeviceId.StartsWith("/dev/dri/", StringComparison.Ordinal)
+                ? Path.GetFileName(DeviceId)
+                : DeviceId;
+        return $"{Vendor} • {DeviceName} ({idTag}, {depth})";
+    }
 }
 
 public sealed record ProfileCapabilityResult(
@@ -51,7 +61,9 @@ public sealed record ProfileCapabilityResult(
     string? DeviceId,
     bool Supported,
     EncoderVerificationStatus Status,
-    string? FailureReason);
+    string? FailureReason,
+    EncodingProfileMode ProfileMode = EncodingProfileMode.LegacyCompatible,
+    string? CommandArgs = null);
 
 public sealed record HardwareEnvironment(
     string OperatingSystemName,
@@ -85,7 +97,10 @@ public sealed record EncoderCapability(
     bool MinimalInitVerified = false,
     bool LegacyProfileVerified = false,
     bool CompatibleProfileVerified = false,
-    EncoderCommandDiagnostic? LastDiagnostic = null)
+    EncoderCommandDiagnostic? LastDiagnostic = null,
+    IReadOnlyList<ProfileCapabilityResult>? ModeResults = null,
+    EncodingProfileMode PreferredVerifiedProfile = EncodingProfileMode.LegacyCompatible,
+    string? ProfileCompatibilityWarning = null)
 {
     public bool IsUsable => Status == EncoderVerificationStatus.Available && (Supports8Bit || Supports10Bit || Supports12Bit);
 
@@ -108,9 +123,11 @@ public sealed record EncoderCapability(
 
     public string StatusDisplay => Status switch
     {
-        EncoderVerificationStatus.Available => string.IsNullOrWhiteSpace(DeviceIdentifier)
-            ? "Verified and available"
-            : $"Verified ({Path.GetFileName(DeviceIdentifier)})",
+        EncoderVerificationStatus.Available => UsableDevices is { Count: > 1 }
+            ? $"Verified ({string.Join(", ", UsableDevices.Select(d => d.DeviceId.StartsWith("/dev/dri/", StringComparison.Ordinal) ? Path.GetFileName(d.DeviceId) : d.DeviceId))})"
+            : string.IsNullOrWhiteSpace(DeviceIdentifier)
+                ? "Verified and available"
+                : $"Verified ({Path.GetFileName(DeviceIdentifier)})",
         EncoderVerificationStatus.Checking => "Checking…",
         EncoderVerificationStatus.NotCompiledIntoFfmpeg => "Encoder not compiled",
         EncoderVerificationStatus.HardwareNotFound => "Hardware unavailable",

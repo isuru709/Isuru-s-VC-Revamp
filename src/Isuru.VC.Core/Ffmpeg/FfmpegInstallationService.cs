@@ -95,25 +95,72 @@ public sealed class FfmpegInstallationService
     }
 
     /// <summary>
-    /// Strictly resolves and validates ONLY the active private application-managed FFmpeg + FFprobe pair.
-    /// NEVER falls back to system PATH, /usr/bin, WinGet, APT, or external system installations.
+    /// Resolves and validates the active paired FFmpeg + FFprobe installation according to
+    /// DependencyResolutionMode (HybridAutomatic default, PrivateOnly, or SystemPreferred).
+    /// Always enforces paired FFmpeg + FFprobe from the SAME directory/build — never mixes private
+    /// ffmpeg with system ffprobe.
     /// </summary>
-    public async Task<FfmpegInstallation?> ResolveActiveAsync(bool forceRefresh = false, CancellationToken token = default)
+    public async Task<FfmpegInstallation?> ResolveActiveAsync(
+        bool forceRefresh = false,
+        CancellationToken token = default,
+        Isuru.VC.Core.Dependencies.DependencyResolutionMode? modeOverride = null)
     {
+        var mode = modeOverride ?? Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode;
+
         if (!forceRefresh)
         {
             lock (cacheLock)
             {
                 if (activeCache != null && activeCache.IsValidPair &&
                     File.Exists(activeCache.FfmpegPath) && File.Exists(activeCache.FfprobePath) &&
-                    Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(activeCache.FfmpegPath, appDataDir))
+                    (mode != Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly ||
+                     Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(activeCache.FfmpegPath, appDataDir)))
                     return activeCache;
             }
         }
 
         var manifest = LoadManifest();
+        var privatePair = await ResolvePrivatePairAsync(manifest, token);
+        var systemPair = mode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly
+            ? null
+            : await ResolveSystemPairAsync(token);
 
-        // Resolve strictly from private application-managed installations inside IsuruVC/tools/ffmpeg/installations/
+        FfmpegInstallation? chosen = null;
+
+        if (mode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly)
+        {
+            chosen = privatePair;
+        }
+        else if (mode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.SystemPreferred)
+        {
+            chosen = systemPair is { IsValidPair: true } ? systemPair : privatePair;
+        }
+        else
+        {
+            // HybridAutomatic:
+            // 1. If user or smart hardware comparison selected System FFmpeg and it is valid, use it.
+            // 2. Otherwise prefer valid Private pair; if Private is missing/broken, seamlessly fall back to verified System pair!
+            if (manifest.PreferSystemFfmpeg && systemPair is { IsValidPair: true })
+                chosen = systemPair;
+            else if (privatePair is { IsValidPair: true })
+                chosen = privatePair;
+            else if (systemPair is { IsValidPair: true })
+                chosen = systemPair;
+            else
+                chosen = privatePair ?? systemPair;
+        }
+
+        lock (cacheLock) activeCache = chosen;
+        Tools.SetActiveFfmpegInstallation(chosen is { IsValidPair: true } ? chosen : null);
+        return chosen;
+    }
+
+    public async Task<FfmpegInstallation?> ResolvePrivatePairAsync(
+        FfmpegInstallationManifest? manifest = null,
+        CancellationToken token = default)
+    {
+        manifest ??= LoadManifest();
+
         if (!string.IsNullOrWhiteSpace(manifest.ActiveBuildId))
         {
             var active = manifest.ManagedInstallations.FirstOrDefault(m => m.BuildId == manifest.ActiveBuildId);
@@ -122,14 +169,10 @@ public sealed class FfmpegInstallationService
                 Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(active.FfprobePath, appDataDir))
             {
                 var inspected = await InspectPairAsync(active.FfmpegPath, active.FfprobePath, active.InstallSource, true, active.IsCustom, token);
-                inspected = inspected with { BuildId = active.BuildId, Channel = active.Channel, VerifiedWorkingEncoders = active.VerifiedWorkingEncoders };
-                lock (cacheLock) activeCache = inspected;
-                Tools.SetActiveFfmpegInstallation(inspected.IsValidPair ? inspected : null);
-                return inspected;
+                return inspected with { BuildId = active.BuildId, Channel = active.Channel, VerifiedWorkingEncoders = active.VerifiedWorkingEncoders };
             }
         }
 
-        // Check if any valid private installation exists in IsuruVC/tools/ffmpeg/installations/ even if ActiveBuildId was empty
         var installsDir = FfmpegInstallationManifest.InstallationsDirectory(appDataDir);
         if (Directory.Exists(installsDir))
         {
@@ -139,18 +182,95 @@ public sealed class FfmpegInstallationService
                 var fp = Path.Combine(dir, ExeName("ffprobe"));
                 if (!File.Exists(ff) || !File.Exists(fp)) continue;
                 var inspected = await InspectPairAsync(ff, fp, "Application managed (private)", true, false, token);
-                if (inspected.IsValidPair)
-                {
-                    lock (cacheLock) activeCache = inspected;
-                    Tools.SetActiveFfmpegInstallation(inspected);
-                    return inspected;
-                }
+                if (inspected.IsValidPair) return inspected;
             }
         }
 
-        lock (cacheLock) activeCache = null;
-        Tools.SetActiveFfmpegInstallation(null);
         return null;
+    }
+
+    /// <summary>
+    /// Discovers and verifies a trusted system-installed paired FFmpeg + FFprobe (same directory, matching version).
+    /// </summary>
+    public async Task<FfmpegInstallation?> ResolveSystemPairAsync(CancellationToken token = default)
+    {
+        var ff = Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.FindSystemExecutable(Isuru.VC.Core.Dependencies.ManagedMediaTool.Ffmpeg);
+        if (string.IsNullOrWhiteSpace(ff)) return null;
+        var dir = Path.GetDirectoryName(ff);
+        if (string.IsNullOrWhiteSpace(dir)) return null;
+        var fp = Path.Combine(dir, ExeName("ffprobe"));
+        if (!File.Exists(fp)) return null;
+        var inspected = await InspectPairAsync(ff, fp, "System installed", isAppManaged: false, isCustom: false, token);
+        return inspected.IsValidPair ? inspected : null;
+    }
+
+    /// <summary>
+    /// Stage 4: Compares private vs system FFmpeg pairs by REAL verified GPU encoder support.
+    /// Does NOT prioritize raw version number over working hardware encoding!
+    /// Returns recommendation details and optionally switches active selection in HybridAutomatic mode
+    /// while preserving both installations.
+    /// </summary>
+    public async Task<(FfmpegInstallation? Recommended, FfmpegInstallation? PrivatePair, FfmpegInstallation? SystemPair, string Explanation)>
+        ComparePrivateAndSystemByHardwareAsync(
+            bool applyRecommendationInHybridMode = false,
+            CancellationToken token = default)
+    {
+        var manifest = LoadManifest();
+        var priv = await ResolvePrivatePairAsync(manifest, token);
+        var sys = await ResolveSystemPairAsync(token);
+
+        if (priv is not { IsValidPair: true } && sys is not { IsValidPair: true })
+            return (null, priv, sys, "Neither private nor system FFmpeg is currently installed.");
+
+        if (priv is not { IsValidPair: true })
+            return (sys, priv, sys, $"System FFmpeg {sys!.ShortVersion} is active (no private FFmpeg installed).");
+
+        if (sys is not { IsValidPair: true })
+            return (priv, priv, sys, $"Private FFmpeg {priv.ShortVersion} is active (no system FFmpeg detected).");
+
+        var privCaps = await new Isuru.VC.Core.Capabilities.EncoderCapabilityService(
+            findFfmpeg: () => priv.FfmpegPath,
+            cachePath: Path.Combine(Path.GetTempPath(), $"isuru-vc-cmp-priv-{priv.FfmpegSha256[..Math.Min(8, priv.FfmpegSha256.Length)]}.json"))
+            .DetectAllAsync(forceRefresh: false, token: token);
+
+        var sysCaps = await new Isuru.VC.Core.Capabilities.EncoderCapabilityService(
+            findFfmpeg: () => sys.FfmpegPath,
+            cachePath: Path.Combine(Path.GetTempPath(), $"isuru-vc-cmp-sys-{sys.FfmpegSha256[..Math.Min(8, sys.FfmpegSha256.Length)]}.json"))
+            .DetectAllAsync(forceRefresh: false, token: token);
+
+        var privGpu = privCaps.Capabilities.Where(c => c.Family != "cpu" && c.IsUsable).Select(c => c.EncoderId).Distinct(StringComparer.Ordinal).ToList();
+        var sysGpu = sysCaps.Capabilities.Where(c => c.Family != "cpu" && c.IsUsable).Select(c => c.EncoderId).Distinct(StringComparer.Ordinal).ToList();
+
+        FfmpegInstallation winner;
+        string note;
+        if (sysGpu.Count > privGpu.Count)
+        {
+            winner = sys with { VerifiedWorkingEncoders = sysCaps.Capabilities.Where(c => c.IsUsable).Select(c => c.EncoderId).ToArray() };
+            note = $"System FFmpeg {sys.ShortVersion} recommended: {sysGpu.Count} verified GPU encoder(s) ({string.Join(", ", sysGpu)}) vs Private FFmpeg {priv.ShortVersion} ({privGpu.Count} GPU encoder(s)). Both installations are preserved.";
+            if (applyRecommendationInHybridMode &&
+                Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.HybridAutomatic)
+            {
+                manifest.PreferSystemFfmpeg = true;
+                manifest.Save(appDataDir);
+                InvalidateCache();
+                Tools.SetActiveFfmpegInstallation(winner);
+            }
+        }
+        else
+        {
+            winner = priv with { VerifiedWorkingEncoders = privCaps.Capabilities.Where(c => c.IsUsable).Select(c => c.EncoderId).ToArray() };
+            note = $"Private FFmpeg {priv.ShortVersion} recommended: {privGpu.Count} verified GPU encoder(s) vs System FFmpeg {sys.ShortVersion} ({sysGpu.Count} GPU encoder(s)). Both installations are preserved.";
+            if (applyRecommendationInHybridMode &&
+                Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.HybridAutomatic)
+            {
+                manifest.PreferSystemFfmpeg = false;
+                manifest.Save(appDataDir);
+                InvalidateCache();
+                Tools.SetActiveFfmpegInstallation(winner);
+            }
+        }
+
+        return (winner, priv, sys, note);
     }
 
     /// <summary>

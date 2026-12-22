@@ -217,7 +217,7 @@ public sealed class FfmpegCompatibilityService
             }
             score += 180;
 
-            // 3. Security / support status
+            // 3. Security / support status (mode-aware!)
             if (c.SecurityStatus == FfmpegSecurityStatus.EndOfLife)
             {
                 if (mode != FfmpegUpdateMode.LegacyCompatibility)
@@ -230,21 +230,29 @@ public sealed class FfmpegCompatibilityService
                     });
                     continue;
                 }
-                score -= 120;
-                notes.Add("SECURITY WARNING: End-of-life FFmpeg branch.");
+                score += 60;
+                notes.Add("Legacy Compatibility mode: older EOL branch allowed with security caution.");
             }
             else if (c.SecurityStatus == FfmpegSecurityStatus.LegacySecurityWarning)
             {
-                if (mode != FfmpegUpdateMode.LegacyCompatibility) score -= 90;
-                notes.Add("Legacy compatibility branch — older security maintenance window.");
+                if (mode == FfmpegUpdateMode.LegacyCompatibility)
+                {
+                    score += 140;
+                    notes.Add("Preferred in Legacy Compatibility mode (older driver/flag compatibility; review security notice).");
+                }
+                else
+                {
+                    score -= 90;
+                    notes.Add("Legacy compatibility branch — older security maintenance window.");
+                }
             }
             else if (c.SecurityStatus == FfmpegSecurityStatus.Supported)
             {
-                score += 120;
+                score += mode == FfmpegUpdateMode.LegacyCompatibility ? 40 : 120;
             }
             else if (c.SecurityStatus == FfmpegSecurityStatus.Maintenance)
             {
-                score += 80;
+                score += mode == FfmpegUpdateMode.LegacyCompatibility ? 140 : 80;
             }
 
             // 4. Machine hardware & driver compatibility
@@ -252,7 +260,7 @@ public sealed class FfmpegCompatibilityService
             {
                 if (profile.NvidiaDriverParsed < c.MinimumNvidiaDriver)
                 {
-                    score -= 160;
+                    score -= mode == FfmpegUpdateMode.LatestStable ? 60 : 180;
                     confidence = FfmpegCompatibilityConfidence.Low;
                     notes.Add($"Requires NVIDIA driver {c.MinimumNvidiaDriver}+ (installed {profile.NvidiaDriverVersion}); NVENC may fail.");
                 }
@@ -263,27 +271,73 @@ public sealed class FfmpegCompatibilityService
                 }
             }
 
-            // On Linux with VAAPI hardware, verify VA-API capability on private builds rather than assuming static compatibility
+            // Hybrid Automatic vs PrivateOnly Linux system package handling
+            bool privateOnly = Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode ==
+                               Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly;
+            bool isCustomCandidate = c.Channel.Equals("Custom", StringComparison.OrdinalIgnoreCase) ||
+                                     c.BuildId.StartsWith("private-import-", StringComparison.OrdinalIgnoreCase);
+
+            if (c.IsPackageManaged && privateOnly)
+            {
+                ranked.Add(c with
+                {
+                    RankScore = -400,
+                    Confidence = FfmpegCompatibilityConfidence.Incompatible,
+                    RecommendationNote = "Excluded while Private Only dependency mode is active (switch to Hybrid Automatic to allow system FFmpeg)."
+                });
+                continue;
+            }
+
             if (profile.OperatingSystemName.Equals("Linux", StringComparison.OrdinalIgnoreCase))
             {
-                if (c.IsPackageManaged)
+                bool linuxHasHw = profile.HasVaapiDrivers || profile.HasIntelGpu || profile.HasAmdGpu;
+                if (c.IsPackageManaged && linuxHasHw)
                 {
-                    ranked.Add(c with
+                    // System distro FFmpeg dynamically links host libva/libvpl/Mesa/Intel drivers
+                    if (mode == FfmpegUpdateMode.MaximumHardwareSupport)
                     {
-                        RankScore = -400,
-                        Confidence = FfmpegCompatibilityConfidence.Incompatible,
-                        RecommendationNote = "Excluded: Isuru's VC uses strictly private application-managed FFmpeg builds (not system packages)."
-                    });
-                    continue;
+                        score += 240;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add("System FFmpeg dynamically links host Intel/AMD VA-API & QSV drivers (maximum Linux GPU support).");
+                    }
+                    else if (mode == FfmpegUpdateMode.SmartCompatible)
+                    {
+                        score += 150;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add("System FFmpeg dynamically links host Intel/AMD VA-API & QSV drivers.");
+                    }
+                    else if (mode == FfmpegUpdateMode.LegacyCompatibility)
+                    {
+                        score += 110;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add("System FFmpeg preserves older compatible ABI & hardware acceleration.");
+                    }
+                    else if (mode == FfmpegUpdateMode.LatestStable)
+                    {
+                        score -= 80;
+                        notes.Add("Older distro package — Latest Stable mode prefers newest official upstream release.");
+                    }
                 }
-                if (c.SupportedHardwareApis.Any(a => a.Equals("vaapi", StringComparison.OrdinalIgnoreCase)))
+                else if (!c.IsPackageManaged && !isCustomCandidate)
                 {
-                    score += 40;
-                }
-                else if (profile.HasVaapiDrivers)
-                {
-                    score -= 40;
-                    notes.Add("Static Linux build may not support host VA-API drivers — verified during staged testing.");
+                    if (c.SupportedHardwareApis.Any(a => a.Equals("vaapi", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // Static BtbN Linux builds compile vaapi flag but omit dynamic host Mesa/iHD driver loading
+                        if (linuxHasHw && c.Provider.Contains("BtbN", StringComparison.OrdinalIgnoreCase))
+                        {
+                            score -= mode == FfmpegUpdateMode.MaximumHardwareSupport ? 120 : 35;
+                            notes.Add("Static Linux build may lack dynamic host VA-API/QSV driver loading.");
+                        }
+                        else
+                        {
+                            score += 40;
+                        }
+                    }
+                    else if (profile.HasVaapiDrivers)
+                    {
+                        score -= 40;
+                        notes.Add("Static Linux build may not support host VA-API drivers — verified during staged testing.");
+                    }
                 }
             }
 
@@ -311,25 +365,85 @@ public sealed class FfmpegCompatibilityService
                     }
                     if (gained.Count > 0)
                     {
-                        score += (mode == FfmpegUpdateMode.MaximumHardwareSupport ? 90 : 45) * gained.Count;
+                        score += (mode == FfmpegUpdateMode.MaximumHardwareSupport ? 110 : 45) * gained.Count;
                         notes.Add($"Enables additional GPU encoder(s): {string.Join(", ", gained)}.");
                     }
                     if (lost.Count == 0) confidence = FfmpegCompatibilityConfidence.High;
                 }
             }
 
-            // 6. Mode-specific weighting
-            bool isStable = c.Channel.Contains("Stable", StringComparison.OrdinalIgnoreCase) || c.Channel.Contains("Release", StringComparison.OrdinalIgnoreCase) || c.IsPackageManaged;
-            score += isStable ? 60 : 15;
+            // 6. Distinct mode-specific weighting so every FfmpegUpdateMode chooses the right build!
+            bool isMaster = c.Channel.Contains("Master", StringComparison.OrdinalIgnoreCase) || c.Version.Contains("master", StringComparison.OrdinalIgnoreCase);
+            bool isStable = !isMaster && (c.Channel.Contains("Stable", StringComparison.OrdinalIgnoreCase) || c.Channel.Contains("Release", StringComparison.OrdinalIgnoreCase) || c.IsPackageManaged);
+            var (major, minor) = ParseFfmpegVersionPair(c.Version);
 
-            var major = ParseFfmpegMajorVersion(c.Version);
-            if (mode == FfmpegUpdateMode.LatestStable)
-                score += major * 20;
-            else
-                score += major * 6;
+            switch (mode)
+            {
+                case FfmpegUpdateMode.LatestStable:
+                    if (isMaster)
+                    {
+                        score -= 120;
+                        notes.Add("Git Master development build deprioritized in Latest Stable mode.");
+                    }
+                    else if (isStable && !c.IsPackageManaged)
+                    {
+                        score += 130 + major * 45 + minor * 5;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add($"Latest Stable mode: prioritizes newest official stable release ({c.Version}).");
+                    }
+                    else
+                    {
+                        score += major * 20 + minor * 2;
+                    }
+                    break;
 
-            if (mode == FfmpegUpdateMode.MaximumHardwareSupport)
-                score += c.SupportedHardwareApis.Count * 15;
+                case FfmpegUpdateMode.MaximumHardwareSupport:
+                    score += c.SupportedHardwareApis.Count * 35;
+                    score += isStable ? 40 : 20;
+                    score += major * 4;
+                    if (!c.IsPackageManaged && profile.OperatingSystemName.Equals("Windows", StringComparison.OrdinalIgnoreCase))
+                        score += 60;
+                    notes.Add($"Maximum Hardware Support mode: ranked by verified GPU APIs ({string.Join(", ", c.SupportedHardwareApis)}).");
+                    break;
+
+                case FfmpegUpdateMode.CustomPrivateImport:
+                    if (isCustomCandidate)
+                    {
+                        score += 500;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add("Custom Private Import mode: active user-imported FFmpeg build prioritized.");
+                    }
+                    else
+                    {
+                        score -= 150;
+                        notes.Add("Custom Private Import mode active — click 'Import Custom FFmpeg Folder' to use your own build.");
+                    }
+                    break;
+
+                case FfmpegUpdateMode.LegacyCompatibility:
+                    if (isMaster || major >= 9)
+                    {
+                        score -= 140;
+                        notes.Add("Newer bleeding-edge branch deprioritized in Legacy Compatibility mode.");
+                    }
+                    else if (major is >= 5 and <= 7)
+                    {
+                        score += 180 - (major - 5) * 15;
+                        confidence = FfmpegCompatibilityConfidence.High;
+                        notes.Add($"Legacy Compatibility mode: older branch ({c.Version}) preferred for aging drivers & legacy flags.");
+                    }
+                    else
+                    {
+                        score += 60;
+                    }
+                    break;
+
+                case FfmpegUpdateMode.SmartCompatible:
+                default:
+                    score += isStable ? 70 : 15;
+                    score += major * 8 + minor;
+                    break;
+            }
 
             if (confidence == FfmpegCompatibilityConfidence.Unknown)
                 confidence = FfmpegCompatibilityConfidence.Medium;
@@ -378,9 +492,14 @@ public sealed class FfmpegCompatibilityService
            encoderId.EndsWith("_vaapi", StringComparison.Ordinal);
 
     public static int ParseFfmpegMajorVersion(string version)
+        => ParseFfmpegVersionPair(version).Major;
+
+    public static (int Major, int Minor) ParseFfmpegVersionPair(string version)
     {
         var m = Regex.Match(version ?? "", @"(?:^|[^\d])(\d+)\.(\d+)");
-        return m.Success && int.TryParse(m.Groups[1].Value, out var major) ? major : 0;
+        if (m.Success && int.TryParse(m.Groups[1].Value, out var major) && int.TryParse(m.Groups[2].Value, out var minor))
+            return (major, minor);
+        return (0, 0);
     }
 
     public static Version? ParseDriverVersion(string? raw)
@@ -542,12 +661,91 @@ public sealed class FfmpegCandidateDiscoveryService
 
     public async Task<IReadOnlyList<FfmpegCandidate>> DiscoverTrustedCandidatesAsync(
         MachineCompatibilityProfile profile,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        string? appDataDir = null)
     {
         var list = new List<FfmpegCandidate>();
         var arch = FfmpegCompatibilityService.NormalizeArch(profile.CpuArchitecture);
 
-        // Strictly private application-managed candidates ONLY (no system package-manager candidates):
+        // 0. Include verified System FFmpeg + FFprobe pair when HybridAutomatic / SystemPreferred mode allows it
+        if (Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode !=
+            Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly)
+        {
+            try
+            {
+                var installSvc = new FfmpegInstallationService(appDataDir);
+                var sysPair = await installSvc.ResolveSystemPairAsync(token);
+                if (sysPair is { IsValidPair: true })
+                {
+                    var sysMajor = FfmpegCompatibilityService.ParseFfmpegMajorVersion(sysPair.ShortVersion);
+                    var hwApis = new List<string> { "cpu" };
+                    if (profile.HasIntelGpu || profile.HasAmdGpu || profile.HasVaapiDrivers) hwApis.Add("vaapi");
+                    if (profile.HasIntelGpu && (profile.HasIntelMediaSdkRuntime || profile.HasIntelOneVplRuntime)) hwApis.Add("qsv");
+                    if (profile.HasNvidiaGpu) hwApis.Add("nvenc");
+
+                    list.Add(new FfmpegCandidate(
+                        BuildId: sysPair.BuildId,
+                        Version: sysPair.ShortVersion,
+                        Provider: $"System Package ({profile.LinuxDistroName} / OS)",
+                        Channel: "System Verified",
+                        ReleaseDate: sysPair.VerifiedAt,
+                        OperatingSystemName: profile.OperatingSystemName,
+                        Architecture: arch,
+                        DownloadUrl: "",
+                        ExpectedSha256: sysPair.FfmpegSha256,
+                        ChecksumSourceUrl: null,
+                        BuildConfiguration: sysPair.BuildConfiguration,
+                        AvailableEncoders: sysPair.VerifiedWorkingEncoders ?? [],
+                        AvailableDecoders: [],
+                        AvailableFilters: [],
+                        SupportedHardwareApis: hwApis,
+                        KnownDriverRequirements: "Dynamically linked with host OS graphics & VA-API/QSV drivers",
+                        MinimumNvidiaDriver: FfmpegCompatibilityService.KnownMinimumNvidiaDriverForFfmpeg(sysPair.ShortVersion),
+                        SharedLibraryRequirements: "Managed by OS package manager",
+                        SecurityStatus: sysMajor >= 6 ? FfmpegSecurityStatus.Supported : FfmpegSecurityStatus.Maintenance,
+                        Confidence: FfmpegCompatibilityConfidence.High,
+                        LicenseSummary: "Distribution package (GPL/LGPL)",
+                        IsTrustedSource: true,
+                        IsPackageManaged: true));
+                }
+            }
+            catch { }
+        }
+
+        // 0b. Include any existing user-imported Custom Private FFmpeg build so CustomPrivateImport mode can select it
+        try
+        {
+            var manifest = FfmpegInstallationManifest.Load(appDataDir);
+            foreach (var cust in manifest.ManagedInstallations.Where(m => m.IsCustom && File.Exists(m.FfmpegPath) && File.Exists(m.FfprobePath)))
+            {
+                list.Add(new FfmpegCandidate(
+                    BuildId: cust.BuildId,
+                    Version: cust.ShortVersion,
+                    Provider: "Custom Private Import",
+                    Channel: "Custom",
+                    ReleaseDate: cust.VerifiedAt,
+                    OperatingSystemName: profile.OperatingSystemName,
+                    Architecture: arch,
+                    DownloadUrl: "",
+                    ExpectedSha256: cust.FfmpegSha256,
+                    ChecksumSourceUrl: null,
+                    BuildConfiguration: cust.BuildConfiguration,
+                    AvailableEncoders: cust.VerifiedWorkingEncoders ?? [],
+                    AvailableDecoders: [],
+                    AvailableFilters: [],
+                    SupportedHardwareApis: ["cpu", "vaapi", "qsv", "nvenc", "amf"],
+                    KnownDriverRequirements: "User-imported custom FFmpeg build",
+                    MinimumNvidiaDriver: null,
+                    SharedLibraryRequirements: "Local private import",
+                    SecurityStatus: FfmpegSecurityStatus.Supported,
+                    Confidence: FfmpegCompatibilityConfidence.High,
+                    LicenseSummary: "User-supplied build",
+                    IsTrustedSource: true,
+                    IsPackageManaged: false));
+            }
+        }
+        catch { }
+
         // 1. Discover BtbN official GitHub Release builds (https://github.com/BtbN/FFmpeg-Builds/releases)
         try
         {

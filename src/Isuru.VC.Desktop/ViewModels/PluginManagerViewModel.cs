@@ -7,27 +7,44 @@ using Isuru.VC.Core.Player;
 
 namespace Isuru.VC.Desktop.ViewModels;
 
+public sealed record DependencyModeOption(DependencyResolutionMode Mode, string Label, string Description)
+{
+    public override string ToString() => Label;
+}
+
 public partial class PluginManagerViewModel : ObservableObject, IDisposable
 {
     private readonly DependencyUpdateService depService;
     private readonly ManagedDependencyInstaller installer;
     private readonly MpvPluginManager pluginManager;
     private readonly MpvConfigurationService mpvConfig;
+    private readonly DependencyStateCoordinator stateCoordinator;
     private readonly Func<bool> isMediaBusy;
     private readonly Func<MpvPlaybackSettings> getPlaybackSettings;
     private readonly Action onPluginStateChanged;
+    private readonly Action saveSettings;
     private readonly Action<string> log;
     private readonly Action<string> setStatus;
     private CancellationTokenSource? opCts;
 
+    public IReadOnlyList<DependencyModeOption> DependencyModeOptions { get; } =
+    [
+        new(DependencyResolutionMode.HybridAutomatic, "Hybrid Automatic (Default)", "Prefer verified private app-managed tools; seamlessly use verified system tools when private is missing, broken, or lacks GPU support."),
+        new(DependencyResolutionMode.PrivateOnly, "Private Only", "Strictly use application-managed tools inside IsuruVC/tools/ without system fallback."),
+        new(DependencyResolutionMode.SystemPreferred, "System Preferred", "Prefer verified system-installed tools; fall back to private app-managed tools when missing.")
+    ];
+
     public ObservableCollection<DependencyInfo> Dependencies { get; } = [];
     public ObservableCollection<ManagedToolOperationResult> LastUpdateAllResults { get; } = [];
+
+    [ObservableProperty] private DependencyModeOption selectedDependencyMode;
+    [ObservableProperty] private bool includeFfsubsyncInUpdateAll = true;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsIdle))]
     private bool isBusy;
 
-    [ObservableProperty] private string statusMessage = "Inspecting private managed dependencies…";
+    [ObservableProperty] private string statusMessage = "Inspecting managed & system dependencies…";
     [ObservableProperty] private double operationProgress;
     [ObservableProperty] private string currentOperationLabel = "";
     [ObservableProperty] private bool hasMissingRequiredTools;
@@ -36,10 +53,27 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private string uoscStatus = "Not installed";
     [ObservableProperty] private string thumbfastStatus = "Not installed";
-    [ObservableProperty] private bool isUoscInstalled;
-    [ObservableProperty] private bool isUoscEnabled;
-    [ObservableProperty] private bool isThumbfastInstalled;
-    [ObservableProperty] private bool isThumbfastEnabled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UoscActionLabel))]
+    private bool isUoscInstalled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UoscToggleLabel))]
+    private bool isUoscEnabled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ThumbfastActionLabel))]
+    private bool isThumbfastInstalled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ThumbfastToggleLabel))]
+    private bool isThumbfastEnabled;
+
+    public string UoscActionLabel => IsUoscInstalled ? "Update uosc" : "Install uosc";
+    public string UoscToggleLabel => IsUoscEnabled ? "Disable" : "Enable";
+    public string ThumbfastActionLabel => IsThumbfastInstalled ? "Update thumbfast" : "Install thumbfast";
+    public string ThumbfastToggleLabel => IsThumbfastEnabled ? "Disable" : "Enable";
 
     public bool IsIdle => !IsBusy;
 
@@ -50,9 +84,11 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
         ManagedDependencyInstaller installer,
         MpvPluginManager pluginManager,
         MpvConfigurationService mpvConfig,
+        DependencyStateCoordinator stateCoordinator,
         Func<bool> isMediaBusy,
         Func<MpvPlaybackSettings> getPlaybackSettings,
         Action onPluginStateChanged,
+        Action saveSettings,
         Action<string> log,
         Action<string> setStatus)
     {
@@ -60,18 +96,47 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
         this.installer = installer;
         this.pluginManager = pluginManager;
         this.mpvConfig = mpvConfig;
+        this.stateCoordinator = stateCoordinator;
         this.isMediaBusy = isMediaBusy;
         this.getPlaybackSettings = getPlaybackSettings;
         this.onPluginStateChanged = onPluginStateChanged;
+        this.saveSettings = saveSettings;
         this.log = log;
         this.setStatus = setStatus;
+
+        selectedDependencyMode = DependencyModeOptions.FirstOrDefault(o => o.Mode == ManagedToolRegistry.Default.ResolutionMode)
+            ?? DependencyModeOptions[0];
+    }
+
+    public void ApplySettings(AppSettings s)
+    {
+        IncludeFfsubsyncInUpdateAll = s.IncludeFfsubsyncInUpdateAll;
+        ManagedToolRegistry.Default.ResolutionMode = s.DependencyMode;
+        SelectedDependencyMode = DependencyModeOptions.FirstOrDefault(o => o.Mode == s.DependencyMode) ?? DependencyModeOptions[0];
+    }
+
+    partial void OnIncludeFfsubsyncInUpdateAllChanged(bool value) => saveSettings();
+
+    partial void OnSelectedDependencyModeChanged(DependencyModeOption value)
+    {
+        if (value == null) return;
+        if (ManagedToolRegistry.Default.ResolutionMode == value.Mode) return;
+        ManagedToolRegistry.Default.ResolutionMode = value.Mode;
+        saveSettings();
+        StatusMessage = $"Dependency mode switched to {value.Label}. Re-resolving tools & reloading hardware encoders…";
+        setStatus(StatusMessage);
+        log(StatusMessage);
+        stateCoordinator.NotifyChanged($"Dependency mode changed to {value.Mode}", requiresHardwareReload: true, "ffmpeg", "ffprobe", "yt-dlp", "deno", "mpv", "python", "ffsubsync");
     }
 
     [RelayCommand]
-    public async Task RefreshDependencies()
+    public Task RefreshDependencies() => RefreshDependenciesAsync(preserveStatusMessage: false);
+
+    public async Task RefreshDependenciesAsync(bool preserveStatusMessage)
     {
         if (IsBusy) return;
         IsBusy = true;
+        var priorStatus = StatusMessage;
         try
         {
             var items = await depService.InspectAllAsync();
@@ -85,9 +150,9 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
             if (HasMissingRequiredTools)
             {
                 var parts = new List<string>();
-                if (IsFfmpegMissing) parts.Add("FFmpeg + FFprobe (install via Step 1: FFmpeg Compatibility)");
-                if (missingCore.Count > 0) parts.Add($"Required tools: {string.Join(", ", missingCore)} (Step 2: Install / Update All)");
-                FirstRunBannerText = "Clean-machine private setup needed — " + string.Join(" • ", parts);
+                if (IsFfmpegMissing) parts.Add("FFmpeg + FFprobe (Step 1: FFmpeg Compatibility)");
+                if (missingCore.Count > 0) parts.Add($"Missing tools: {string.Join(", ", missingCore)} (Step 2: Install / Update All)");
+                FirstRunBannerText = "Tool setup needed — " + string.Join(" • ", parts);
             }
             else
             {
@@ -109,7 +174,16 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
                 ? "Not installed (optional timeline thumbnails)"
                 : $"{tf.Version} • {(tf.Enabled ? "Enabled" : "Disabled")}";
 
-            StatusMessage = $"Inspected {items.Count} private tool(s) & plugin(s) inside {ManagedToolRegistry.Default.ToolsRoot}";
+            if (!preserveStatusMessage)
+            {
+                var privCount = items.Count(i => i.ActiveSource == ToolInstallSource.Private);
+                var sysCount = items.Count(i => i.ActiveSource == ToolInstallSource.System);
+                StatusMessage = $"Mode: {SelectedDependencyMode.Label} • {privCount} Private, {sysCount} System verified.";
+            }
+            else
+            {
+                StatusMessage = priorStatus;
+            }
             onPluginStateChanged();
         }
         catch (Exception ex)
@@ -124,10 +198,10 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
     private void OpenFfmpegCompatibility() => RequestOpenFfmpegCompatibility?.Invoke();
 
     [RelayCommand]
-    public Task UpdateAllTools() => RunUpdateAllAsync(includeOptionalFfsubsync: false);
+    public Task UpdateAllTools() => RunUpdateAllAsync(IncludeFfsubsyncInUpdateAll);
 
     [RelayCommand]
-    public Task InstallAllRequiredTools() => RunUpdateAllAsync(includeOptionalFfsubsync: false);
+    public Task InstallAllRequiredTools() => RunUpdateAllAsync(IncludeFfsubsyncInUpdateAll);
 
     private async Task RunUpdateAllAsync(bool includeOptionalFfsubsync)
     {
@@ -145,7 +219,7 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
         ReplaceCts();
         try
         {
-            CurrentOperationLabel = "Updating private tools (FFmpeg & FFprobe excluded)…";
+            CurrentOperationLabel = "Updating tools (FFmpeg & FFprobe strictly excluded)…";
             var summary = await installer.UpdateAllNonFfmpegToolsAsync(
                 includeOptionalFfsubsync,
                 p =>
@@ -178,7 +252,9 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
         {
             IsBusy = false;
             CurrentOperationLabel = "";
-            await RefreshDependencies();
+            await RefreshDependenciesAsync(preserveStatusMessage: true);
+            // Stage 9 & 10: Always trigger centralized reload of dependencies & hardware capabilities after Update All!
+            stateCoordinator.NotifyChanged("Update All Tools completed", requiresHardwareReload: true, "yt-dlp", "deno", "mpv", "python", "ffsubsync", "uosc", "thumbfast");
         }
     }
 
@@ -220,7 +296,8 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
             StatusMessage = $"{res.DisplayName}: {res.Outcome} — {res.Message}";
             setStatus(StatusMessage);
             log(StatusMessage);
-            await RefreshDependencies();
+            await RefreshDependenciesAsync(preserveStatusMessage: true);
+            stateCoordinator.NotifyChanged($"{res.DisplayName} rolled back", requiresHardwareReload: true, res.ToolId);
         }
         catch (Exception ex) { StatusMessage = ex.Message; }
     }
@@ -260,7 +337,9 @@ public partial class PluginManagerViewModel : ObservableObject, IDisposable
         {
             IsBusy = false;
             CurrentOperationLabel = "";
-            await RefreshDependencies();
+            await RefreshDependenciesAsync(preserveStatusMessage: true);
+            // Stage 9: Always refresh active paths & hardware capabilities after any install/update/repair!
+            stateCoordinator.NotifyChanged($"{ManagedToolRegistry.DisplayName(tool)} installed/updated", requiresHardwareReload: true, ManagedToolRegistry.ToolId(tool));
         }
     }
 

@@ -198,7 +198,16 @@ public sealed class FfmpegValidationService
         cts.CancelAfter(timeout);
         try
         {
-            using var p = new Process { StartInfo = Tools.StartInfo(exePath, args, cwd) };
+            var dir = Path.GetDirectoryName(exePath) ?? "";
+            var ffCandidate = Path.Combine(dir, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+            var fpCandidate = Path.Combine(dir, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+            using var p = new Process
+            {
+                StartInfo = Tools.StartInfo(
+                    exePath, args, cwd,
+                    explicitFfmpegPath: File.Exists(ffCandidate) ? ffCandidate : null,
+                    explicitFfprobePath: File.Exists(fpCandidate) ? fpCandidate : null)
+            };
             p.Start();
             var stdout = p.StandardOutput.ReadToEndAsync();
             var stderr = p.StandardError.ReadToEndAsync();

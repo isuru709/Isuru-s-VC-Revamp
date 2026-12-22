@@ -93,7 +93,8 @@ public sealed record ConversionOptions(
     BurnInStyle? SubtitleStyle = null,
     int? BitDepth = null,
     string? HardwareDeviceId = null,
-    EncodingProfileMode ProfileMode = EncodingProfileMode.LegacyCompatible)
+    EncodingProfileMode ProfileMode = EncodingProfileMode.LegacyCompatible,
+    bool VaapiUseCqp = true)
 {
     public int ResolvedBitDepth => BitDepth ?? (HighBitDepth ? 10 : 8);
 }
@@ -168,45 +169,100 @@ public static class EncodingPlan
     {
         if (string.IsNullOrWhiteSpace(hardwareDeviceId) || hardwareDeviceId.Equals("auto", StringComparison.OrdinalIgnoreCase))
             return [];
-        // NVENC supports explicit -gpu <index> selection in FFmpeg.
-        // AMF and QSV rely on automatic runtime selection unless explicit hwaccel_device is verified.
+        // NVENC supports explicit -gpu <index> output option in FFmpeg.
+        // Linux QSV uses pre-input -init_hw_device (see BuildHardwareInitArgs); AMF relies on automatic runtime selection.
         if (e.Family == "nvenc" && int.TryParse(hardwareDeviceId, out var gpuIdx) && gpuIdx >= 0)
             return ["-gpu", gpuIdx.ToString()];
         return [];
     }
 
     /// <summary>
-    /// Minimal encoder initialization arguments with NO preset/rate-control flags.
-    /// Used in Stage 7 Level 2/3 probing to separate hardware initialization from preset incompatibilities.
+    /// Pre-input hardware device initialization arguments emitted BEFORE -i.
+    /// - Linux VAAPI: -vaapi_device /dev/dri/renderD*
+    /// - Linux Intel QSV: -init_hw_device qsv=hw:/dev/dri/renderD* -filter_hw_device hw
+    ///   (ensures QSV explicitly binds to the verified Intel DRM render node and never touches AMD render nodes).
     /// </summary>
-    public static string[] MinimalInitArgs(Encoder e, string? vaapiDevice = null, string? hardwareDeviceId = null)
+    public static string[] BuildHardwareInitArgs(Encoder e, string? vaapiDevice = null, string? hardwareDeviceId = null)
     {
         if (e.Family == "vaapi")
         {
+            var dev = !string.IsNullOrWhiteSpace(vaapiDevice) ? vaapiDevice : hardwareDeviceId;
+            return !string.IsNullOrWhiteSpace(dev) ? ["-vaapi_device", dev] : [];
+        }
+
+        if (e.Family == "qsv" && OperatingSystem.IsLinux())
+        {
+            var dev = !string.IsNullOrWhiteSpace(hardwareDeviceId) && hardwareDeviceId.StartsWith("/dev/dri/", StringComparison.Ordinal)
+                ? hardwareDeviceId
+                : !string.IsNullOrWhiteSpace(vaapiDevice) && vaapiDevice.StartsWith("/dev/dri/", StringComparison.Ordinal)
+                    ? vaapiDevice
+                    : null;
+            if (!string.IsNullOrWhiteSpace(dev))
+                return ["-init_hw_device", $"qsv=hw:{dev}", "-filter_hw_device", "hw"];
+        }
+
+        return [];
+    }
+
+    /// <summary>
+    /// Minimal encoder initialization arguments with NO preset or rate-control flags.
+    /// Separates Layer 4 (minimal hardware init) from Layers 5-8 (legacy/compatible preset testing).
+    /// </summary>
+    public static string[] MinimalInitArgs(
+        Encoder e,
+        string? vaapiDevice = null,
+        string? hardwareDeviceId = null,
+        string? pixelFormatOverride = null)
+    {
+        var initArgs = BuildHardwareInitArgs(e, vaapiDevice, hardwareDeviceId);
+
+        if (e.Family == "vaapi")
+        {
+            var upFmt = string.IsNullOrWhiteSpace(pixelFormatOverride) ? "nv12" : pixelFormatOverride;
             return
             [
                 "-hide_banner", "-v", "error",
-                "-vaapi_device", vaapiDevice ?? "",
+                ..initArgs,
                 "-f", "lavfi", "-i", "color=size=320x240:rate=25",
-                "-frames:v", "2",
-                "-vf", "format=nv12,hwupload",
+                "-frames:v", "3",
+                "-vf", $"format={upFmt},hwupload",
                 "-c:v", e.Id,
                 "-f", "null", "-"
             ];
         }
 
         var extraDev = BuildHardwareDeviceProbeArgs(e, hardwareDeviceId);
-        var safePix = e.Family == "qsv" ? "nv12" : e.Id == "libvvenc" ? "yuv420p10le" : "yuv420p";
+        var safePix = !string.IsNullOrWhiteSpace(pixelFormatOverride)
+            ? pixelFormatOverride
+            : e.Family == "qsv" ? "nv12" : e.Id == "libvvenc" ? "yuv420p10le" : "yuv420p";
         return
         [
             "-hide_banner", "-v", "error",
+            ..initArgs,
             "-f", "lavfi", "-i", "color=size=320x240:rate=25",
-            "-frames:v", "2",
+            "-frames:v", "3",
             "-c:v", e.Id,
             "-pix_fmt", safePix,
             ..extraDev,
             "-f", "null", "-"
         ];
+    }
+
+    public static string[] VaapiPresetWithRateControl(Encoder e, Mode m, bool useCqp = true)
+    {
+        if (!useCqp)
+            return ["-c:v", e.Id];
+
+        var i = m == Mode.Compress ? 0 : m == Mode.Fast ? 1 : 2;
+        string Pick(params string[] x) => x[i];
+        var av1 = e.Id.StartsWith("av1_", StringComparison.Ordinal);
+        var h264 = e.Id.StartsWith("h264_", StringComparison.Ordinal);
+        // FFmpeg vaapi_encode_av1 does NOT have a -qp AVOption; it uses -global_quality (0..255 base_q_idx).
+        // h264_vaapi and hevc_vaapi use -rc_mode CQP -qp <0..52>.
+        if (av1)
+            return ["-c:v", e.Id, "-rc_mode", "CQP", "-global_quality", Pick("128", "120", "85")];
+        var qp = h264 ? Pick("26", "27", "21") : Pick("27", "27", "22");
+        return ["-c:v", e.Id, "-rc_mode", "CQP", "-qp", qp];
     }
 
     /// <summary>
@@ -263,10 +319,7 @@ public static class EncodingPlan
         var h264 = id.StartsWith("h264_", StringComparison.Ordinal);
 
         if (e.Family == "vaapi")
-        {
-            var qp = av1 ? Pick("30", "28", "23") : h264 ? Pick("26", "27", "21") : Pick("27", "27", "22");
-            return ["-c:v", id, "-rc_mode", "CQP", "-qp", qp];
-        }
+            return VaapiPresetWithRateControl(e, m, useCqp: true);
 
         // LegacyCompatible preserves all legacy CRF/CQ/QP/preset/QSV -b:v 0 quality intent while resolving
         // documented FFmpeg incompatibilities (av1_nvenc vbr_hq, hevc_amf/av1_amf -qp_b, vp9 -speed, svtav1 12-bit).
@@ -341,11 +394,11 @@ public static class EncodingPlan
 
         List<string> a = ["-hide_banner", "-nostdin", "-n"];
 
-        if (o.Format != "mp3" && o.Encoder.Family == "vaapi")
+        if (o.Format != "mp3")
         {
-            if (string.IsNullOrWhiteSpace(o.VaapiDevice))
+            if (o.Encoder.Family == "vaapi" && string.IsNullOrWhiteSpace(o.VaapiDevice))
                 throw new InvalidOperationException("No tested VAAPI device path was supplied for Linux VAAPI encoding.");
-            a.AddRange(["-vaapi_device", o.VaapiDevice]);
+            a.AddRange(BuildHardwareInitArgs(o.Encoder, o.VaapiDevice, o.HardwareDeviceId));
         }
 
         a.AddRange(["-i", input]);
@@ -384,7 +437,10 @@ public static class EncodingPlan
                 filters.Add($"format={VaapiUploadFormat(o.Encoder, o.ResolvedBitDepth >= 10)},hwupload");
 
             a.AddRange(["-vf", string.Join(',', filters)]);
-            a.AddRange(Preset(o.Encoder, o.Mode, o.ResolvedBitDepth, o.ProfileMode));
+            if (o.Encoder.Family == "vaapi" && !o.VaapiUseCqp)
+                a.AddRange(VaapiPresetWithRateControl(o.Encoder, o.Mode, useCqp: false));
+            else
+                a.AddRange(Preset(o.Encoder, o.Mode, o.ResolvedBitDepth, o.ProfileMode));
             a.AddRange(BuildHardwareDeviceProbeArgs(o.Encoder, o.HardwareDeviceId));
             // Legacy original AVI used AAC; LegacyCompatible/ModernOptimized retains AAC for MP4/MKV/MOV/FLV and libmp3lame for broad AVI compatibility unless LegacyOriginal requested.
             var audioCodec = o.Format == "webm"

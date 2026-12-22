@@ -18,6 +18,51 @@ public sealed record PrivilegeDiagnosticReport(
 /// </summary>
 public static class PrivilegeDiagnosticsService
 {
+    public static bool IsLinuxRoot() => OperatingSystem.IsLinux() && Environment.IsPrivilegedProcess;
+
+    public static async Task<(bool Ok, string Message)> RepairLinuxRenderGroupMembershipAsync(CancellationToken token = default)
+    {
+        if (!OperatingSystem.IsLinux())
+            return (false, "DRM render/video group membership applies to Linux only.");
+
+        var report = Inspect();
+        if (!report.HasInaccessibleRenderNodes)
+            return (true, "All detected /dev/dri/renderD* nodes are already readable and writable by your current user.");
+
+        var user = Environment.UserName;
+        if (string.IsNullOrWhiteSpace(user) || !user.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.'))
+            return (false, "Could not safely determine current Linux username.");
+
+        var pkexec = SystemUtilityResolver.Find("pkexec");
+        var usermod = File.Exists("/usr/sbin/usermod") ? "/usr/sbin/usermod" : File.Exists("/sbin/usermod") ? "/sbin/usermod" : null;
+        if (pkexec == null || usermod == null)
+            return (false, $"Polkit/usermod unavailable. Run manually: sudo usermod -aG render,video {user} (then sign out and sign back in).");
+
+        var psi = new ProcessStartInfo(pkexec)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add(usermod);
+        psi.ArgumentList.Add("-aG");
+        psi.ArgumentList.Add("render,video");
+        psi.ArgumentList.Add(user);
+
+        using var p = new Process { StartInfo = psi };
+        p.Start();
+        var errTask = p.StandardError.ReadToEndAsync();
+        using var reg = token.Register(() => Tools.Kill(p));
+        await p.WaitForExitAsync(token);
+        var err = (await errTask).Trim();
+        if (p.ExitCode == 0)
+            return (true, $"Added '{user}' to the 'render' and 'video' groups. Sign out and sign back in for the new group permissions to take effect.");
+        if (p.ExitCode is 126 or 127)
+            return (false, "Authorization was cancelled or denied.");
+        return (false, $"Failed to update group membership (exit {p.ExitCode}): {err}");
+    }
+
     public static PrivilegeDiagnosticReport Inspect()
     {
         bool elevated = Environment.IsPrivilegedProcess;

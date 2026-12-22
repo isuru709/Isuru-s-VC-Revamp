@@ -68,6 +68,7 @@ public sealed class ManagedDependencyInstaller
     private readonly MpvConfigurationService mpvConfig;
     private readonly MpvPluginManager pluginManager;
     private readonly DependencyOperationLock opLock;
+    private readonly SystemPackageManagerService systemPkgManager;
     private readonly HttpClient http;
     private readonly Func<ManagedMediaTool, CancellationToken, Task<ManagedToolAsset?>>? customAssetResolver;
 
@@ -77,13 +78,15 @@ public sealed class ManagedDependencyInstaller
         MpvPluginManager pluginManager,
         DependencyOperationLock opLock,
         HttpMessageHandler? handler = null,
-        Func<ManagedMediaTool, CancellationToken, Task<ManagedToolAsset?>>? customAssetResolver = null)
+        Func<ManagedMediaTool, CancellationToken, Task<ManagedToolAsset?>>? customAssetResolver = null,
+        SystemPackageManagerService? systemPkgManager = null)
     {
         this.registry = registry;
         this.mpvConfig = mpvConfig;
         this.pluginManager = pluginManager;
         this.opLock = opLock;
         this.customAssetResolver = customAssetResolver;
+        this.systemPkgManager = systemPkgManager ?? new SystemPackageManagerService();
         http = handler != null
             ? new HttpClient(handler)
             : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
@@ -129,14 +132,16 @@ public sealed class ManagedDependencyInstaller
     /// and never claims full success if any tool failed.
     /// </summary>
     public async Task<UpdateAllSummary> UpdateAllNonFfmpegToolsAsync(
-        bool includeOptionalFfsubsync = false,
+        bool includeOptionalFfsubsync = true,
         Action<UpdateAllProgress>? onProgress = null,
         CancellationToken token = default)
     {
         using var lease = opLock.AcquireUpdateLease("Update All Tools");
 
-        // Snapshot FFmpeg & FFprobe identity BEFORE Update All to guarantee invariance
+        // Snapshot FFmpeg & FFprobe identity BEFORE Update All to guarantee invariance (private & system)
         var ffBefore = FfmpegInstallationManifest.Load(registry.AppDataRoot).ActiveBuildId;
+        var ffPathBefore = Tools.Find("ffmpeg");
+        var fpPathBefore = Tools.Find("ffprobe");
 
         var results = new List<ManagedToolOperationResult>();
         var plan = new List<string> { "yt-dlp", "deno", "mpv" };
@@ -201,11 +206,15 @@ public sealed class ManagedDependencyInstaller
 
         // Explicitly append FFmpeg and FFprobe exclusion entries and assert invariance
         var ffAfter = FfmpegInstallationManifest.Load(registry.AppDataRoot).ActiveBuildId;
-        if (!string.Equals(ffBefore, ffAfter, StringComparison.Ordinal))
-            throw new InvalidOperationException("Invariant violation: FFmpeg active installation changed during Update All.");
+        var ffPathAfter = Tools.Find("ffmpeg");
+        var fpPathAfter = Tools.Find("ffprobe");
+        if (!string.Equals(ffBefore, ffAfter, StringComparison.Ordinal) ||
+            !string.Equals(ffPathBefore, ffPathAfter, StringComparison.Ordinal) ||
+            !string.Equals(fpPathBefore, fpPathAfter, StringComparison.Ordinal))
+            throw new InvalidOperationException("Invariant violation: FFmpeg/FFprobe active installation changed during Update All.");
 
-        results.Add(new ManagedToolOperationResult("ffmpeg", "FFmpeg", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager."));
-        results.Add(new ManagedToolOperationResult("ffprobe", "FFprobe", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager."));
+        results.Add(new ManagedToolOperationResult("ffmpeg", "FFmpeg", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system)."));
+        results.Add(new ManagedToolOperationResult("ffprobe", "FFprobe", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system)."));
 
         bool allOk = !cancelled && results.All(x => x.Success || x.Outcome is "Skipped" or "Excluded");
         var summaryLines = results.Select(x => $"{x.DisplayName} — {x.Outcome}{(string.IsNullOrWhiteSpace(x.Message) ? "" : $" ({x.Message})")}");
@@ -223,10 +232,10 @@ public sealed class ManagedDependencyInstaller
         if (existing == null && !installIfMissingWhenMpvInstalled)
             return new ManagedToolOperationResult(pluginId, name, true, "Skipped", "", "Optional plugin not installed.");
 
-        // Ensure private mpv exists before installing/updating mpv plugins
-        var mpvExe = registry.FindPrivateExecutable(ManagedMediaTool.Mpv);
+        // Ensure resolved mpv (private or verified system fallback in Hybrid mode) exists before installing/updating mpv plugins
+        var mpvExe = registry.FindExecutable(ManagedMediaTool.Mpv);
         if (mpvExe == null && existing == null)
-            return new ManagedToolOperationResult(pluginId, name, true, "Skipped", "", "Private mpv not installed yet.");
+            return new ManagedToolOperationResult(pluginId, name, true, "Skipped", "", "mpv not installed yet.");
 
         try
         {
@@ -262,6 +271,24 @@ public sealed class ManagedDependencyInstaller
         bool wasMissing = current.Status == ManagedToolStatus.Missing;
         bool wasBroken = current.Status == ManagedToolStatus.Broken;
 
+        // If SystemPreferred mode is explicitly selected, try safe OS package adapter first when supported
+        if (registry.ResolutionMode == DependencyResolutionMode.SystemPreferred)
+        {
+            var pm = systemPkgManager.DetectPackageManager();
+            if (pm != SystemPackageManagerKind.None && systemPkgManager.ResolvePackageNames(tool, pm).Length > 0)
+            {
+                onProgress?.Invoke(20, $"Installing/updating system {name} via {pm}…");
+                var sysPkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: current.ActiveSource == ToolInstallSource.System && !forceReinstall, token);
+                var afterSys = await registry.ResolveAndValidateAsync(tool, token);
+                if (sysPkgRes.Success && afterSys.Status == ManagedToolStatus.Installed)
+                {
+                    onProgress?.Invoke(100, $"{name} verified ({afterSys.Version}).");
+                    return new ManagedToolOperationResult(id, name, true, wasMissing ? "Installed" : "Updated", afterSys.Version,
+                        $"System {name} verified ({afterSys.ExecutablePath}).");
+                }
+            }
+        }
+
         onProgress?.Invoke(5, $"Checking official upstream release for {name}…");
         var asset = customAssetResolver != null
             ? await customAssetResolver(tool, token)
@@ -269,16 +296,50 @@ public sealed class ManagedDependencyInstaller
 
         if (asset == null)
         {
+            // Stage 3: In HybridAutomatic / SystemPreferred mode, install or verify compatible system package when private build is unavailable (e.g., Linux mpv)
+            if (registry.ResolutionMode != DependencyResolutionMode.PrivateOnly)
+            {
+                var pm = systemPkgManager.DetectPackageManager();
+                var pkgs = systemPkgManager.ResolvePackageNames(tool, pm);
+                if (pm != SystemPackageManagerKind.None && pkgs.Length > 0)
+                {
+                    // If system tool is already installed & verified and we weren't forced to upgrade, attempt upgrade only if requested or validate existing
+                    if (current.Status == ManagedToolStatus.Installed && current.ActiveSource == ToolInstallSource.System && !forceReinstall)
+                    {
+                        onProgress?.Invoke(100, $"Using verified system {name} ({current.Version}).");
+                        return new ManagedToolOperationResult(id, name, true, "Already up to date", current.Version,
+                            $"Verified system {name} active at {current.ExecutablePath} (no standalone Linux private build published upstream).");
+                    }
+
+                    onProgress?.Invoke(30, $"Installing/updating {name} via system package manager ({pm})…");
+                    var pkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: false, token);
+                    var postCheck = await registry.ResolveAndValidateAsync(tool, token);
+                    if (pkgRes.Success && postCheck.Status == ManagedToolStatus.Installed)
+                    {
+                        onProgress?.Invoke(100, $"{name} installed via {pm} ({postCheck.Version}).");
+                        return new ManagedToolOperationResult(id, name, true, wasMissing ? "Installed" : "Updated", postCheck.Version,
+                            $"Installed via {pm} and verified at {postCheck.ExecutablePath}.");
+                    }
+                    if (!pkgRes.Success && postCheck.Status == ManagedToolStatus.Installed)
+                    {
+                        return new ManagedToolOperationResult(id, name, true, "Already up to date", postCheck.Version,
+                            $"System package update skipped ({pkgRes.Message}); existing verified {name} remains active at {postCheck.ExecutablePath}.");
+                    }
+                    return new ManagedToolOperationResult(id, name, false, "Failed", postCheck.Version, pkgRes.Message);
+                }
+            }
+
             var reason = tool == ManagedMediaTool.Mpv && OperatingSystem.IsLinux()
-                ? "No official portable Linux mpv archive is published upstream for this architecture. You can import a compatible portable mpv bundle (e.g., AppImage) via 'Import private mpv' without falling back to system /usr/bin/mpv."
+                ? "No official portable Linux mpv archive is published upstream. Switch to Hybrid Automatic mode to use/install system mpv, or import a portable mpv bundle."
                 : $"No compatible official {name} build was found for {RuntimeInformation.OSDescription} / {RuntimeInformation.ProcessArchitecture}.";
             return new ManagedToolOperationResult(id, name, false, "Failed", current.Version, reason);
         }
 
         if (!forceReinstall && current.Status == ManagedToolStatus.Installed &&
+            current.ActiveSource == ToolInstallSource.Private &&
             current.Version.Contains(asset.Version.TrimStart('v'), StringComparison.OrdinalIgnoreCase))
         {
-            return new ManagedToolOperationResult(id, name, true, "Already up to date", current.Version, $"Already running {asset.Version}.");
+            return new ManagedToolOperationResult(id, name, true, "Already up to date", current.Version, $"Already running private {asset.Version}.");
         }
 
         if (!IsApprovedToolUrl(asset.DownloadUrl))
@@ -376,20 +437,21 @@ public sealed class ManagedDependencyInstaller
         bool wasMissing = current.Status == ManagedToolStatus.Missing;
         bool wasBroken = current.Status == ManagedToolStatus.Broken;
 
-        // 1. Ensure private Python runtime exists (install automatically if missing; NEVER use system Python/pip/pipx!)
+        // 1. Prefer private Python; in Hybrid/SystemPreferred mode, fall back cleanly to verified system python3
+        //    to build an ISOLATED private venv under IsuruVC/tools/ffsubsync/environments/ (never runs unsafe pip into OS Python!).
         var pyRes = await registry.ResolveAndValidateAsync(ManagedMediaTool.Python, token);
         if (pyRes.Status != ManagedToolStatus.Installed)
         {
-            onProgress?.Invoke(10, "Installing private Python runtime required by ffsubsync…");
+            onProgress?.Invoke(10, "Installing Python runtime required for isolated ffsubsync environment…");
             var pyInstall = await InstallOrUpdateCoreNoLockAsync(ManagedMediaTool.Python, false, (p, m) => onProgress?.Invoke(10 + p * 0.4, m), token);
-            if (!pyInstall.Success)
-                return new ManagedToolOperationResult("ffsubsync", "ffsubsync", false, "Failed", current.Version,
-                    "Private Python installation failed (required for ffsubsync): " + pyInstall.Message);
             pyRes = await registry.ResolveAndValidateAsync(ManagedMediaTool.Python, token);
+            if (pyRes.Status != ManagedToolStatus.Installed)
+                return new ManagedToolOperationResult("ffsubsync", "ffsubsync", false, "Failed", current.Version,
+                    "Python installation failed (required for isolated ffsubsync venv): " + pyInstall.Message);
         }
 
         if (string.IsNullOrWhiteSpace(pyRes.ExecutablePath))
-            return new ManagedToolOperationResult("ffsubsync", "ffsubsync", false, "Failed", current.Version, "Private Python executable unavailable.");
+            return new ManagedToolOperationResult("ffsubsync", "ffsubsync", false, "Failed", current.Version, "Python executable unavailable.");
 
         // 2. Create isolated private Python virtual environment under IsuruVC/tools/ffsubsync/environments/<stamp>
         var envDir = Path.Combine(registry.FfsubsyncEnvsDir, $"env-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}");
@@ -810,8 +872,16 @@ public sealed class ManagedDependencyInstaller
         {
             var direct = Path.Combine(payloadDir, candidate);
             if (File.Exists(direct)) return direct;
-            var match = Directory.EnumerateFiles(payloadDir, candidate, SearchOption.AllDirectories).FirstOrDefault();
-            if (match != null) return match;
+
+            var directBin = Path.Combine(payloadDir, "bin", candidate);
+            if (File.Exists(directBin)) return directBin;
+
+            // Prefer executables inside any /bin/ directory (e.g. python/bin/python3) before arbitrary nested matches
+            var allMatches = Directory.EnumerateFiles(payloadDir, candidate, SearchOption.AllDirectories).ToList();
+            var binMatch = allMatches.FirstOrDefault(p =>
+                p.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+            if (binMatch != null) return binMatch;
+            if (allMatches.Count > 0) return allMatches[0];
         }
         return null;
     }
@@ -857,9 +927,36 @@ public sealed class ManagedDependencyInstaller
     {
         Directory.CreateDirectory(dst);
         foreach (var f in Directory.EnumerateFiles(src))
-            File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), overwrite: true);
+        {
+            var target = Path.Combine(dst, Path.GetFileName(f));
+            var fi = new FileInfo(f);
+            // Preserve relative symlinks on Unix (e.g. python3 -> python3.12, libpython3.12.so -> libpython3.12.so.1.0)
+            if (!OperatingSystem.IsWindows() && !string.IsNullOrEmpty(fi.LinkTarget) && !Path.IsPathRooted(fi.LinkTarget))
+            {
+                if (File.Exists(target) || new FileInfo(target).LinkTarget != null)
+                    try { File.Delete(target); } catch { }
+                File.CreateSymbolicLink(target, fi.LinkTarget);
+                continue;
+            }
+
+            File.Copy(f, target, overwrite: true);
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(target, File.GetUnixFileMode(f)); } catch { }
+            }
+        }
         foreach (var d in Directory.EnumerateDirectories(src))
-            CopyDirectory(d, Path.Combine(dst, Path.GetFileName(d)));
+        {
+            var target = Path.Combine(dst, Path.GetFileName(d));
+            var di = new DirectoryInfo(d);
+            if (!OperatingSystem.IsWindows() && !string.IsNullOrEmpty(di.LinkTarget) && !Path.IsPathRooted(di.LinkTarget))
+            {
+                if (Directory.Exists(target)) try { Directory.Delete(target, true); } catch { }
+                Directory.CreateSymbolicLink(target, di.LinkTarget);
+                continue;
+            }
+            CopyDirectory(d, target);
+        }
     }
 
     private static string FirstLine(string text)

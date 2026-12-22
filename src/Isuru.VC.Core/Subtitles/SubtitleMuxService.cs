@@ -417,9 +417,11 @@ public sealed class SubtitleMuxService
         var subFile = request.ExternalSubtitles[0].FilePath;
         EncodingPlan.PrepareSubtitleFile(subFile, Path.Combine(workDir, "subtitle.srt"));
 
-        // Re-verify the chosen encoder before running burn-in.
-        var dev = await Tools.Probe(opts, token);
-        if (dev != null) opts = opts with { VaapiDevice = dev };
+        // Re-verify the chosen encoder & profile before running burn-in so preflight matches actual conversion.
+        var plan = await Tools.ProbeAndResolveOptionsAsync(opts, token);
+        opts = plan.ResolvedOptions;
+        if (!string.IsNullOrWhiteSpace(plan.FallbackNote))
+            warnings.Add(plan.FallbackNote);
 
         return EncodingPlan.Build(request.InputVideoPath, outputPath, opts, hasSubtitle: true);
     }

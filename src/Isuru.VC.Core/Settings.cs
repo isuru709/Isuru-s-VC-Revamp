@@ -15,6 +15,11 @@ public sealed class AppSettings
     public Mode Mode { get; set; } = Mode.Compress;
     public bool PreserveAspect { get; set; } = true;
     public bool HighBitDepth { get; set; }
+    public int BitDepth { get; set; } = 8;
+    public EncodingProfileMode ProfileMode { get; set; } = EncodingProfileMode.LegacyOriginal;
+    public string? PreferredHardwareDeviceId { get; set; }
+    public Dependencies.DependencyResolutionMode DependencyMode { get; set; } = Dependencies.DependencyResolutionMode.HybridAutomatic;
+    public bool IncludeFfsubsyncInUpdateAll { get; set; } = true;
     public string OutputFolder { get; set; } = "";
     public string DownloadType { get; set; } = "Video + audio";
     public string Quality { get; set; } = "Best available";
@@ -71,6 +76,7 @@ public sealed class AppSettings
             loaded.PlayerSpeed = Math.Clamp(loaded.PlayerSpeed <= 0 ? 1.0 : loaded.PlayerSpeed, 0.25, 4.0);
             if (loaded.Theme is not ("Dark" or "Light")) loaded.Theme = "Dark";
             if (!EncodingPlan.Formats.Contains(loaded.Format)) loaded.Format = "mp4";
+            if (loaded.BitDepth is not (8 or 10 or 12)) loaded.BitDepth = loaded.HighBitDepth ? 10 : 8;
             if (loaded.PreferredSubtitleLanguages is null or { Count: 0 })
                 loaded.PreferredSubtitleLanguages = ["en"];
             return loaded;

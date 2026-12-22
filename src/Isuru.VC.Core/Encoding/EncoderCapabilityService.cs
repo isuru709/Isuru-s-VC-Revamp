@@ -51,6 +51,16 @@ public sealed class EncoderCapabilityService
         return Path.Combine(baseDir, "IsuruVC", "encoder-capabilities-cache.json");
     }
 
+    public void InvalidateCache()
+    {
+        try
+        {
+            if (File.Exists(cachePath))
+                File.Delete(cachePath);
+        }
+        catch { }
+    }
+
     public async Task<HardwareProbeReport> DetectAllAsync(
         bool forceRefresh = false,
         Action<EncoderCapability>? onProgress = null,
@@ -169,10 +179,14 @@ public sealed class EncoderCapabilityService
 
         if (!compiled.Contains(enc.Id))
         {
+            var notCompiledFix = enc.Family == "amf" && env.OperatingSystemName.Equals("Linux", StringComparison.OrdinalIgnoreCase) && env.HasAmdGpu
+                ? "AMD AMF is a proprietary AMF-SDK encoder not compiled into this Linux FFmpeg build. Use the verified AMD VAAPI encoder (/dev/dri/renderD*) on Linux instead."
+                : null;
             return new EncoderCapability(
                 enc.Id, enc.Label, enc.Family, vendor, "Not available", null,
                 false, EncoderVerificationStatus.NotCompiledIntoFfmpeg, false, false,
-                $"Encoder '{enc.Id}' is not compiled into this FFmpeg build.", now, version);
+                $"Encoder '{enc.Id}' is not compiled into this FFmpeg build.", now, version,
+                CorrectiveAction: notCompiledFix);
         }
 
         // Software encoders: fast verification that FFmpeg accepts the encoder; 10-bit tested separately for applicable codecs.
@@ -219,19 +233,48 @@ public sealed class EncoderCapabilityService
         bool supports8 = false;
         bool supports10 = false;
         bool supports12 = false;
+        bool legacyVerified = false;
+        bool compatVerified = false;
+        var modeResults = new List<ProfileCapabilityResult>();
         string? failReason = null;
         string? corrective = null;
+        string? warning = null;
         EncoderVerificationStatus status = EncoderVerificationStatus.Available;
 
         if (!isVvcOnly10)
         {
-            var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null);
+            // Verify LegacyOriginal across Compress, Fast, and Quality (not just Compress!) so LegacyProfileVerified is 100% accurate.
+            int legPassed = 0;
+            var legFailedModes = new List<Mode>();
+            foreach (var m in new[] { Mode.Compress, Mode.Fast, Mode.Quality })
+            {
+                var legArgs = BuildProbeArgs(enc, m, 8, null, null, EncodingProfileMode.LegacyOriginal);
+                var legRes = await probeRunner(ffmpegPath, legArgs, perEncoderTimeout, token);
+                if (legRes.ExitCode == 0)
+                {
+                    legPassed++;
+                    supports8 = true;
+                    modeResults.Add(new ProfileCapabilityResult(m, 8, "cpu", true, EncoderVerificationStatus.Available, null, EncodingProfileMode.LegacyOriginal, string.Join(' ', legArgs)));
+                }
+                else
+                {
+                    legFailedModes.Add(m);
+                    modeResults.Add(new ProfileCapabilityResult(m, 8, "cpu", false, ClassifyFailure(legRes.Stderr, legRes.TimedOut, enc.Family, true), SummarizeError(legRes.Stderr, legRes.TimedOut), EncodingProfileMode.LegacyOriginal, string.Join(' ', legArgs)));
+                }
+            }
+            legacyVerified = legPassed == 3;
+            if (legPassed > 0 && legFailedModes.Count > 0)
+                warning = $"Legacy Original failed on {string.Join(", ", legFailedModes)}; verified Legacy Compatible fallback will be used for those mode(s).";
+
+            var args8 = BuildProbeArgs(enc, Mode.Fast, 8, null, null, EncodingProfileMode.LegacyCompatible);
             var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
             if (res8.ExitCode == 0)
             {
+                compatVerified = true;
                 supports8 = true;
+                modeResults.Add(new ProfileCapabilityResult(Mode.Fast, 8, "cpu", true, EncoderVerificationStatus.Available, null, EncodingProfileMode.LegacyCompatible, string.Join(' ', args8)));
             }
-            else
+            else if (!supports8)
             {
                 status = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
                 failReason = SummarizeError(res8.Stderr, res8.TimedOut);
@@ -241,11 +284,18 @@ public sealed class EncoderCapabilityService
 
         if (EncodingPlan.Supports10Bit(enc) && (supports8 || isVvcOnly10))
         {
-            var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null);
+            var args10 = BuildProbeArgs(enc, Mode.Fast, 10, null, null, EncodingProfileMode.LegacyCompatible);
             var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
             if (res10.ExitCode == 0)
             {
                 supports10 = true;
+                compatVerified = true;
+                if (isVvcOnly10)
+                {
+                    var legVvc = BuildProbeArgs(enc, Mode.Fast, 10, null, null, EncodingProfileMode.LegacyOriginal);
+                    var rLegVvc = await probeRunner(ffmpegPath, legVvc, perEncoderTimeout, token);
+                    legacyVerified = rLegVvc.ExitCode == 0;
+                }
             }
             else if (isVvcOnly10)
             {
@@ -257,7 +307,7 @@ public sealed class EncoderCapabilityService
 
         if (EncodingPlan.Supports12Bit(enc) && (supports8 || supports10))
         {
-            var args12 = BuildProbeArgs(enc, Mode.Fast, 12, vaapiDevice: null);
+            var args12 = BuildProbeArgs(enc, Mode.Fast, 12, null, null, EncodingProfileMode.LegacyCompatible);
             var res12 = await probeRunner(ffmpegPath, args12, perEncoderTimeout, token);
             supports12 = res12.ExitCode == 0;
         }
@@ -269,11 +319,19 @@ public sealed class EncoderCapabilityService
             corrective = null;
         }
 
+        var preferredProfile = legacyVerified ? EncodingProfileMode.LegacyOriginal : EncodingProfileMode.LegacyCompatible;
         var display = isVvcOnly10 ? $"{enc.Label} (10-bit only)" : enc.Label;
         return new EncoderCapability(
             enc.Id, display, enc.Family, "CPU", "System Processor", "cpu",
             true, status, supports8, supports10, failReason, now, version,
-            supports12, [new UsableDeviceOption("cpu", "System Processor", "CPU", supports8, supports10, supports12)], corrective);
+            supports12, [new UsableDeviceOption("cpu", "System Processor", "CPU", supports8, supports10, supports12)], corrective,
+            MinimalInitVerified: supports8 || supports10,
+            LegacyProfileVerified: legacyVerified,
+            CompatibleProfileVerified: compatVerified,
+            LastDiagnostic: null,
+            ModeResults: modeResults,
+            PreferredVerifiedProfile: preferredProfile,
+            ProfileCompatibilityWarning: warning);
     }
 
     private async Task<EncoderCapability> ProbeVendorHardwareEncoderAsync(
@@ -287,110 +345,214 @@ public sealed class EncoderCapabilityService
         var vendor = VendorForFamily(enc.Family);
         var matchingGpus = env.Gpus.Where(g => string.Equals(g.Vendor, vendor, StringComparison.OrdinalIgnoreCase)).ToList();
 
-        // Enumerate per-GPU devices for multi-GPU NVENC; for AMF/QSV or single GPU, probe cleanly without unsupported flags.
-        var usableDevices = new List<UsableDeviceOption>();
-        EncoderVerificationStatus lastStatus = EncoderVerificationStatus.ProbeFailed;
-        string? lastError = null;
-        string? lastCorrective = null;
-
+        // Build per-device candidate list:
+        // - Multi-GPU NVENC: explicit -gpu 0, -gpu 1, ...
+        // - Linux Intel QSV: explicit Intel /dev/dri/renderD* node(s) so AMD render nodes are NEVER selected!
+        // - Windows/single-device AMF & QSV without explicit render node: honest Automatic (vendor runtime)
+        var targetDevices = new List<(string DeviceId, string DeviceName)>();
         if (enc.Family == "nvenc" && matchingGpus.Count > 1)
         {
             for (int i = 0; i < matchingGpus.Count; i++)
+                targetDevices.Add(((matchingGpus[i].VendorDeviceIndex ?? i).ToString(), matchingGpus[i].Name));
+        }
+        else if (enc.Family == "qsv" && OperatingSystem.IsLinux())
+        {
+            var intelNodes = matchingGpus.Where(g => !string.IsNullOrWhiteSpace(g.RenderNode)).ToList();
+            if (intelNodes.Count > 0)
+            {
+                foreach (var g in intelNodes)
+                    targetDevices.Add((g.RenderNode!, g.Name));
+            }
+            else
+            {
+                targetDevices.Add(("auto", $"Automatic ({vendor} runtime)"));
+            }
+        }
+        else
+        {
+            var singleGpu = matchingGpus.FirstOrDefault();
+            bool explicitBinding = enc.Family == "nvenc" && singleGpu?.VendorDeviceIndex is int;
+            var devName = explicitBinding ? singleGpu!.Name : $"Automatic ({vendor} runtime)";
+            var singleDevId = explicitBinding ? singleGpu!.VendorDeviceIndex!.Value.ToString() : "auto";
+            targetDevices.Add((singleDevId, devName));
+        }
+
+        var usableDevices = new List<UsableDeviceOption>();
+        var allModeResults = new List<ProfileCapabilityResult>();
+        bool anyMinimalOk = false;
+        bool anyLegacyOk = false;
+        bool anyCompatOk = false;
+        EncoderVerificationStatus lastStatus = EncoderVerificationStatus.ProbeFailed;
+        string? lastError = null;
+        string? lastCorrective = null;
+        EncoderCommandDiagnostic? lastDiag = null;
+        var warnings = new List<string>();
+
+        foreach (var (devId, devName) in targetDevices)
+        {
+            token.ThrowIfCancellationRequested();
+
+            // Layer 4: Minimal hardware initialization probe (NO preset/rate-control flags).
+            // Try documented primary pixel format first, then fallback pixel format if pixel-format rejected.
+            var minArgs = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: null, hardwareDeviceId: devId);
+            var minRes = await probeRunner(ffmpegPath, minArgs, perEncoderTimeout, token);
+            if (minRes.ExitCode != 0 && ClassifyFailure(minRes.Stderr, minRes.TimedOut, enc.Family, false) == EncoderVerificationStatus.UnsupportedPixelFormat)
+            {
+                var altPix = enc.Family == "qsv" ? "yuv420p" : "nv12";
+                var altMinArgs = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: null, hardwareDeviceId: devId, pixelFormatOverride: altPix);
+                var altMinRes = await probeRunner(ffmpegPath, altMinArgs, perEncoderTimeout, token);
+                if (altMinRes.ExitCode == 0)
+                {
+                    minArgs = altMinArgs;
+                    minRes = altMinRes;
+                }
+            }
+
+            if (minRes.ExitCode != 0)
+            {
+                var failStatus = ClassifyFailure(minRes.Stderr, minRes.TimedOut, enc.Family, minimalInitSucceeded: false);
+                lastStatus = failStatus;
+                lastError = SummarizeError(minRes.Stderr, minRes.TimedOut);
+                lastCorrective = SuggestCorrectiveAction(failStatus, enc.Family, minRes.Stderr);
+                lastDiag = new EncoderCommandDiagnostic(
+                    ffmpegPath, version, devName, enc.Id, EncodingProfileMode.LegacyOriginal,
+                    string.Join(' ', EncodingPlan.LegacyOriginalPreset(enc, Mode.Compress, false)),
+                    string.Join(' ', BuildProbeArgs(enc, Mode.Compress, 8, null, devId, EncodingProfileMode.LegacyCompatible)),
+                    string.Join(' ', minArgs), minRes.ExitCode, minRes.Stderr, failStatus.ToString());
+                continue;
+            }
+
+            anyMinimalOk = true;
+
+            // Layers 5, 6, 7: ACTUALLY EXECUTE LegacyOriginal for Compress, Fast, and Quality independently!
+            // Confirmed Bug A fix: LegacyProfileVerified is ONLY set true when an actual LegacyOriginal command exits 0!
+            bool devLegacyAny = false;
+            bool devCompatAny = false;
+            var failedLegacyModes = new List<Mode>();
+            var failedAllModes = new List<Mode>();
+            string? firstWorkingCmd = null;
+            EncodingProfileMode firstWorkingProfile = EncodingProfileMode.LegacyOriginal;
+
+            foreach (var mode in new[] { Mode.Compress, Mode.Fast, Mode.Quality })
             {
                 token.ThrowIfCancellationRequested();
-                var gpu = matchingGpus[i];
-                var idxStr = (gpu.VendorDeviceIndex ?? i).ToString();
-                var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null, hardwareDeviceId: idxStr);
-                var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
-                if (res8.ExitCode == 0)
+                var legArgs = BuildProbeArgs(enc, mode, 8, vaapiDevice: null, hardwareDeviceId: devId, EncodingProfileMode.LegacyOriginal);
+                var legRes = await probeRunner(ffmpegPath, legArgs, perEncoderTimeout, token);
+                if (legRes.ExitCode == 0)
                 {
-                    bool s10 = false;
-                    if (EncodingPlan.Supports10Bit(enc))
-                    {
-                        var r10 = await probeRunner(ffmpegPath, BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: idxStr), perEncoderTimeout, token);
-                        s10 = r10.ExitCode == 0;
-                    }
-                    usableDevices.Add(new UsableDeviceOption(idxStr, gpu.Name, vendor, true, s10));
+                    devLegacyAny = true;
+                    anyLegacyOk = true;
+                    firstWorkingCmd ??= string.Join(' ', legArgs);
+                    allModeResults.Add(new ProfileCapabilityResult(mode, 8, devId, true, EncoderVerificationStatus.Available, null, EncodingProfileMode.LegacyOriginal, string.Join(' ', legArgs)));
                 }
                 else
                 {
-                    lastStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
-                    lastError = SummarizeError(res8.Stderr, res8.TimedOut);
-                    lastCorrective = SuggestCorrectiveAction(lastStatus, enc.Family, res8.Stderr);
+                    failedLegacyModes.Add(mode);
+                    var legFailStatus = ClassifyFailure(legRes.Stderr, legRes.TimedOut, enc.Family, minimalInitSucceeded: true);
+                    allModeResults.Add(new ProfileCapabilityResult(mode, 8, devId, false, legFailStatus, SummarizeError(legRes.Stderr, legRes.TimedOut), EncodingProfileMode.LegacyOriginal, string.Join(' ', legArgs)));
+
+                    // Layer 8: Execute LegacyCompatible fallback for modes where LegacyOriginal failed
+                    var compArgs = BuildProbeArgs(enc, mode, 8, vaapiDevice: null, hardwareDeviceId: devId, EncodingProfileMode.LegacyCompatible);
+                    var compRes = await probeRunner(ffmpegPath, compArgs, perEncoderTimeout, token);
+                    if (compRes.ExitCode == 0)
+                    {
+                        devCompatAny = true;
+                        anyCompatOk = true;
+                        if (firstWorkingCmd == null)
+                        {
+                            firstWorkingCmd = string.Join(' ', compArgs);
+                            firstWorkingProfile = EncodingProfileMode.LegacyCompatible;
+                        }
+                        allModeResults.Add(new ProfileCapabilityResult(mode, 8, devId, true, EncoderVerificationStatus.Available, null, EncodingProfileMode.LegacyCompatible, string.Join(' ', compArgs)));
+                    }
+                    else
+                    {
+                        failedAllModes.Add(mode);
+                        var compFailStatus = ClassifyFailure(compRes.Stderr, compRes.TimedOut, enc.Family, minimalInitSucceeded: true);
+                        lastStatus = compFailStatus;
+                        lastError = SummarizeError(compRes.Stderr, compRes.TimedOut);
+                        lastCorrective = SuggestCorrectiveAction(compFailStatus, enc.Family, compRes.Stderr);
+                        allModeResults.Add(new ProfileCapabilityResult(mode, 8, devId, false, compFailStatus, lastError, EncodingProfileMode.LegacyCompatible, string.Join(' ', compArgs)));
+                        lastDiag = new EncoderCommandDiagnostic(
+                            ffmpegPath, version, devName, enc.Id, EncodingProfileMode.LegacyCompatible,
+                            string.Join(' ', legArgs), string.Join(' ', compArgs), string.Join(' ', compArgs),
+                            compRes.ExitCode, compRes.Stderr, compFailStatus.ToString());
+                    }
                 }
             }
 
-            if (usableDevices.Count > 0)
+            // If all LegacyOriginal modes passed, also run one quick LegacyCompatible verification on Mode.Fast so CompatibleProfileVerified is measured accurately
+            if (devLegacyAny && !devCompatAny)
             {
-                var primary = usableDevices[0];
-                return new EncoderCapability(
-                    enc.Id, enc.Label, enc.Family, vendor, primary.DeviceName, primary.DeviceId,
-                    true, EncoderVerificationStatus.Available,
-                    usableDevices.Any(d => d.Supports8Bit),
-                    usableDevices.Any(d => d.Supports10Bit),
-                    null, now, version, false, usableDevices, null);
+                var compCheckArgs = BuildProbeArgs(enc, Mode.Fast, 8, null, devId, EncodingProfileMode.LegacyCompatible);
+                var compCheckRes = await probeRunner(ffmpegPath, compCheckArgs, perEncoderTimeout, token);
+                if (compCheckRes.ExitCode == 0)
+                {
+                    devCompatAny = true;
+                    anyCompatOk = true;
+                }
             }
 
-            var fallbackGpu = matchingGpus[0];
-            return new EncoderCapability(
-                enc.Id, enc.Label, enc.Family, vendor, fallbackGpu.Name, fallbackGpu.PciId,
-                true, lastStatus, false, false, lastError, now, version, false, null, lastCorrective);
+            if (devLegacyAny || devCompatAny)
+            {
+                // Layer 9: Verify 10-bit separately per device using the verified profile
+                bool supports10 = false;
+                if (EncodingPlan.Supports10Bit(enc))
+                {
+                    var pref10 = devLegacyAny ? EncodingProfileMode.LegacyOriginal : EncodingProfileMode.LegacyCompatible;
+                    var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: devId, pref10);
+                    var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
+                    if (res10.ExitCode != 0 && pref10 == EncodingProfileMode.LegacyOriginal)
+                    {
+                        var compat10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: devId, EncodingProfileMode.LegacyCompatible);
+                        res10 = await probeRunner(ffmpegPath, compat10, perEncoderTimeout, token);
+                    }
+                    supports10 = res10.ExitCode == 0;
+                }
+
+                usableDevices.Add(new UsableDeviceOption(devId, devName, vendor, true, supports10));
+
+                if (failedAllModes.Count > 0)
+                    warnings.Add($"Mode(s) {string.Join(", ", failedAllModes)} failed; other mode(s) verified and available.");
+                else if (failedLegacyModes.Count > 0 && devCompatAny)
+                    warnings.Add($"Legacy Original failed on {string.Join(", ", failedLegacyModes)}; verified Legacy Compatible fallback available.");
+
+                var legSample = string.Join(' ', EncodingPlan.LegacyOriginalPreset(enc, Mode.Compress, false));
+                var compSample = string.Join(' ', BuildProbeArgs(enc, Mode.Compress, 8, null, devId, EncodingProfileMode.LegacyCompatible));
+                lastDiag = new EncoderCommandDiagnostic(
+                    ffmpegPath, version, devName, enc.Id, firstWorkingProfile,
+                    legSample, compSample, firstWorkingCmd ?? legSample, 0, "", "Verified");
+            }
         }
 
-        var singleGpu = matchingGpus.FirstOrDefault();
-        // Stage 7.1: Do NOT falsely claim a specific GPU was tested when AMF/QSV rely on automatic selection!
-        bool explicitBinding = enc.Family == "nvenc" && singleGpu?.VendorDeviceIndex is int;
-        var devName = explicitBinding ? singleGpu!.Name : $"Automatic ({vendor} runtime)";
-        var singleDevId = explicitBinding ? singleGpu!.VendorDeviceIndex!.Value.ToString() : "auto";
-
-        var legacyArgsStr = string.Join(' ', EncodingPlan.LegacyOriginalPreset(enc, Mode.Fast, false));
-        var compatArgsArr = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: null, hardwareDeviceId: singleDevId, EncodingProfileMode.LegacyCompatible);
-        var compatArgsStr = string.Join(' ', compatArgsArr);
-
-        // Stage 7 Level 2/3: First run minimal hardware initialization probe (NO preset flags)
-        var minArgs = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: null, hardwareDeviceId: singleDevId);
-        var minRes = await probeRunner(ffmpegPath, minArgs, perEncoderTimeout, token);
-        if (minRes.ExitCode != 0)
+        if (usableDevices.Count > 0)
         {
-            var failStatus = ClassifyFailure(minRes.Stderr, minRes.TimedOut, enc.Family, minimalInitSucceeded: false);
-            var diag = new EncoderCommandDiagnostic(ffmpegPath, version, devName, enc.Id, EncodingProfileMode.LegacyCompatible,
-                legacyArgsStr, compatArgsStr, string.Join(' ', minArgs), minRes.ExitCode, minRes.Stderr, failStatus.ToString());
+            var primary = usableDevices[0];
+            var preferredProfile = anyLegacyOk ? EncodingProfileMode.LegacyOriginal : EncodingProfileMode.LegacyCompatible;
             return new EncoderCapability(
-                enc.Id, enc.Label, enc.Family, vendor, devName, singleDevId,
-                true, failStatus, false, false, SummarizeError(minRes.Stderr, minRes.TimedOut), now, version,
-                false, null, SuggestCorrectiveAction(failStatus, enc.Family, minRes.Stderr),
-                MinimalInitVerified: false, LegacyProfileVerified: false, CompatibleProfileVerified: false, LastDiagnostic: diag);
+                enc.Id, enc.Label, enc.Family, vendor, primary.DeviceName, primary.DeviceId,
+                true, EncoderVerificationStatus.Available,
+                usableDevices.Any(d => d.Supports8Bit),
+                usableDevices.Any(d => d.Supports10Bit),
+                null, now, version, false, usableDevices, null,
+                MinimalInitVerified: anyMinimalOk,
+                LegacyProfileVerified: anyLegacyOk,
+                CompatibleProfileVerified: anyCompatOk,
+                LastDiagnostic: lastDiag,
+                ModeResults: allModeResults,
+                PreferredVerifiedProfile: preferredProfile,
+                ProfileCompatibilityWarning: warnings.Count > 0 ? string.Join(" ", warnings) : null);
         }
 
-        // Stage 7 Level 4/5: Minimal hardware init SUCCEEDED — now test compatible preset independently!
-        var resSingle8 = await probeRunner(ffmpegPath, compatArgsArr, perEncoderTimeout, token);
-        if (resSingle8.ExitCode != 0)
-        {
-            var presetFailStatus = ClassifyFailure(resSingle8.Stderr, resSingle8.TimedOut, enc.Family, minimalInitSucceeded: true);
-            var diag = new EncoderCommandDiagnostic(ffmpegPath, version, devName, enc.Id, EncodingProfileMode.LegacyCompatible,
-                legacyArgsStr, compatArgsStr, compatArgsStr, resSingle8.ExitCode, resSingle8.Stderr, presetFailStatus.ToString());
-            return new EncoderCapability(
-                enc.Id, enc.Label, enc.Family, vendor, devName, singleDevId,
-                true, presetFailStatus, false, false, SummarizeError(resSingle8.Stderr, resSingle8.TimedOut), now, version,
-                false, null, SuggestCorrectiveAction(presetFailStatus, enc.Family, resSingle8.Stderr),
-                MinimalInitVerified: true, LegacyProfileVerified: false, CompatibleProfileVerified: false, LastDiagnostic: diag);
-        }
-
-        bool supports10 = false;
-        if (EncodingPlan.Supports10Bit(enc))
-        {
-            var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: singleDevId);
-            var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
-            supports10 = res10.ExitCode == 0;
-        }
-
-        var okDiag = new EncoderCommandDiagnostic(ffmpegPath, version, devName, enc.Id, EncodingProfileMode.LegacyCompatible,
-            legacyArgsStr, compatArgsStr, compatArgsStr, 0, "", "Verified");
-        usableDevices.Add(new UsableDeviceOption(singleDevId, devName, vendor, true, supports10));
+        var fallbackTarget = targetDevices[0];
         return new EncoderCapability(
-            enc.Id, enc.Label, enc.Family, vendor, devName, singleDevId,
-            true, EncoderVerificationStatus.Available, true, supports10, null, now, version, false, usableDevices, null,
-            MinimalInitVerified: true, LegacyProfileVerified: true, CompatibleProfileVerified: true, LastDiagnostic: okDiag);
+            enc.Id, enc.Label, enc.Family, vendor, fallbackTarget.DeviceName, fallbackTarget.DeviceId,
+            true, lastStatus, false, false, lastError, now, version, false, null, lastCorrective,
+            MinimalInitVerified: anyMinimalOk,
+            LegacyProfileVerified: false,
+            CompatibleProfileVerified: false,
+            LastDiagnostic: lastDiag,
+            ModeResults: allModeResults);
     }
 
     private async Task<EncoderCapability> ProbeVaapiEncoderAsync(
@@ -414,64 +576,138 @@ public sealed class EncoderCapabilityService
                 enc.Id, enc.Label, enc.Family, "VAAPI", "No /dev/dri/renderD* device", null,
                 true, EncoderVerificationStatus.HardwareNotFound, false, false,
                 "No Linux DRM render node (/dev/dri/renderD*) found.", now, version,
-                false, null, "Ensure VA-API kernel DRM drivers are loaded and your user belongs to the 'render' or 'video' group.");
+                false, null, "Ensure VA-API kernel DRM drivers are loaded and your user has read/write access to /dev/dri/renderD*.");
         }
 
         EncoderVerificationStatus lastStatus = EncoderVerificationStatus.UnsupportedCodec;
         string? lastError = null;
         string? lastCorrective = null;
         GpuDeviceInfo? lastGpu = renderGpus[0];
+        EncoderCommandDiagnostic? lastDiag = null;
+        var modeResults = new List<ProfileCapabilityResult>();
+        var warnings = new List<string>();
+        bool anyMinimalOk = false;
 
-        // Discover and retain ALL usable render nodes (not just the first!)
-        var usableNodes = new List<(GpuDeviceInfo Gpu, UsableDeviceOption Option)>();
+        // Discover and retain ALL usable render nodes independently (never assume renderD128=Intel or renderD129=AMD!)
+        var usableNodes = new List<(GpuDeviceInfo Gpu, UsableDeviceOption Option, string VerifiedCmd)>();
 
         foreach (var gpu in renderGpus)
         {
             token.ThrowIfCancellationRequested();
             lastGpu = gpu;
             var dev = gpu.RenderNode!;
-            var args8 = BuildProbeArgs(enc, Mode.Fast, 8, vaapiDevice: dev);
-            var res8 = await probeRunner(ffmpegPath, args8, perEncoderTimeout, token);
 
-            if (res8.ExitCode == 0)
+            // Stage 7.3 Step 1: Minimal VAAPI probe FIRST (-vaapi_device DEVICE -vf format=nv12,hwupload -c:v <enc> -f null -)
+            // NEVER bundle -rc_mode CQP -qp into the basic hardware availability check!
+            var minArgs = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: dev);
+            var minRes = await probeRunner(ffmpegPath, minArgs, perEncoderTimeout, token);
+
+            if (minRes.ExitCode != 0)
             {
-                bool supports10 = false;
-                if (EncodingPlan.Supports10Bit(enc))
+                lastStatus = ClassifyFailure(minRes.Stderr, minRes.TimedOut, enc.Family, minimalInitSucceeded: false);
+                lastError = SummarizeError(minRes.Stderr, minRes.TimedOut);
+                lastCorrective = SuggestCorrectiveAction(lastStatus, enc.Family, minRes.Stderr);
+                lastDiag = new EncoderCommandDiagnostic(
+                    ffmpegPath, version, $"{gpu.Vendor} • {gpu.Name} ({Path.GetFileName(dev)})", enc.Id,
+                    EncodingProfileMode.LegacyCompatible, string.Join(' ', minArgs), string.Join(' ', minArgs),
+                    string.Join(' ', minArgs), minRes.ExitCode, minRes.Stderr, lastStatus.ToString());
+                continue;
+            }
+
+            anyMinimalOk = true;
+
+            // Stage 7.3 Step 2: Test CQP rate-control across ALL 3 modes (Compress, Fast, Quality) per render node!
+            // If CQP fails on a device/driver, keep the encoder usable with minimal/auto VAAPI RC!
+            int cqpPassed = 0;
+            string? firstCqpCmd = null;
+            foreach (var m in new[] { Mode.Compress, Mode.Fast, Mode.Quality })
+            {
+                var cqpArgs = BuildProbeArgs(enc, m, 8, vaapiDevice: dev, null, EncodingProfileMode.LegacyCompatible);
+                var cqpRes = await probeRunner(ffmpegPath, cqpArgs, perEncoderTimeout, token);
+                if (cqpRes.ExitCode == 0)
                 {
-                    var args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: dev);
-                    var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
-                    supports10 = res10.ExitCode == 0;
+                    cqpPassed++;
+                    firstCqpCmd ??= string.Join(' ', cqpArgs);
+                    modeResults.Add(new ProfileCapabilityResult(m, 8, dev, true, EncoderVerificationStatus.Available, null, EncodingProfileMode.LegacyCompatible, string.Join(' ', cqpArgs)));
                 }
-                usableNodes.Add((gpu, new UsableDeviceOption(dev, gpu.Name, gpu.Vendor, true, supports10)));
+                else
+                {
+                    modeResults.Add(new ProfileCapabilityResult(m, 8, dev, false, ClassifyFailure(cqpRes.Stderr, cqpRes.TimedOut, enc.Family, true), SummarizeError(cqpRes.Stderr, cqpRes.TimedOut), EncodingProfileMode.LegacyCompatible, string.Join(' ', cqpArgs)));
+                }
             }
-            else
+
+            bool cqpOk = cqpPassed == 3;
+            if (!cqpOk)
             {
-                lastStatus = ClassifyFailure(res8.Stderr, res8.TimedOut, enc.Family);
-                lastError = SummarizeError(res8.Stderr, res8.TimedOut);
-                lastCorrective = SuggestCorrectiveAction(lastStatus, enc.Family, res8.Stderr);
+                warnings.Add($"{gpu.Vendor} ({Path.GetFileName(dev)}): CQP rate-control not supported across all modes; using verified default VAAPI rate control.");
+                modeResults.Add(new ProfileCapabilityResult(Mode.Compress, 8, dev, true, EncoderVerificationStatus.Available, "CQP unsupported; minimal VAAPI RC verified.", EncodingProfileMode.LegacyCompatible, string.Join(' ', minArgs)));
             }
+
+            // Stage 7.3 Step 3: Probe 10-bit (p010le) independently per render node!
+            bool supports10 = false;
+            if (EncodingPlan.Supports10Bit(enc))
+            {
+                var args10 = cqpOk
+                    ? BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: dev, null, EncodingProfileMode.LegacyCompatible)
+                    : EncodingPlan.MinimalInitArgs(enc, vaapiDevice: dev, pixelFormatOverride: "p010le");
+                var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
+                if (res10.ExitCode != 0 && cqpOk)
+                {
+                    var min10 = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: dev, pixelFormatOverride: "p010le");
+                    res10 = await probeRunner(ffmpegPath, min10, perEncoderTimeout, token);
+                }
+                supports10 = res10.ExitCode == 0;
+            }
+
+            var verifiedCmd = cqpOk && firstCqpCmd != null ? firstCqpCmd : string.Join(' ', minArgs);
+            usableNodes.Add((gpu, new UsableDeviceOption(dev, gpu.Name, gpu.Vendor, true, supports10, false, SupportsCqp: cqpOk), verifiedCmd));
         }
 
         if (usableNodes.Count > 0)
         {
             var primary = usableNodes[0];
             var allOpts = usableNodes.Select(x => x.Option).ToList();
+            var distinctVendors = usableNodes.Select(x => x.Gpu.Vendor).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var vendorHeader = distinctVendors.Count > 1 ? string.Join(" & ", distinctVendors) : primary.Gpu.Vendor;
             var label = usableNodes.Count == 1
                 ? $"{primary.Gpu.Vendor} VAAPI • {CodecLabel(enc.Id)} ({Path.GetFileName(primary.Option.DeviceId)})"
-                : $"{primary.Gpu.Vendor} VAAPI • {CodecLabel(enc.Id)} ({Path.GetFileName(primary.Option.DeviceId)} +{usableNodes.Count - 1})";
+                : $"{vendorHeader} VAAPI • {CodecLabel(enc.Id)} ({usableNodes.Count} GPUs)";
+
+            // Show ALL verified GPUs clearly in DeviceName and combined diagnostic report (never hide AMD behind Intel!)
+            var combinedDevices = string.Join("  +  ", usableNodes.Select(x => $"{x.Gpu.Vendor} ({Path.GetFileName(x.Option.DeviceId)}, {(x.Option.Supports10Bit ? "8/10-bit" : "8-bit")})"));
+            var combinedCmds = string.Join(Environment.NewLine, usableNodes.Select(x => $"[{x.Gpu.Vendor} {Path.GetFileName(x.Option.DeviceId)}] {x.VerifiedCmd}"));
+            lastDiag = new EncoderCommandDiagnostic(
+                ffmpegPath, version, combinedDevices, enc.Id,
+                EncodingProfileMode.LegacyCompatible,
+                "N/A (Linux VAAPI encoder — uses verified VAAPI CQP/auto rate control)",
+                combinedCmds,
+                primary.VerifiedCmd,
+                0, "", "Verified");
 
             return new EncoderCapability(
-                enc.Id, label, enc.Family, primary.Gpu.Vendor, primary.Gpu.Name, primary.Option.DeviceId,
+                enc.Id, label, enc.Family, vendorHeader, combinedDevices, primary.Option.DeviceId,
                 true, EncoderVerificationStatus.Available,
                 allOpts.Any(d => d.Supports8Bit),
                 allOpts.Any(d => d.Supports10Bit),
-                null, now, version, false, allOpts, null);
+                null, now, version, false, allOpts, null,
+                MinimalInitVerified: anyMinimalOk,
+                LegacyProfileVerified: false,
+                CompatibleProfileVerified: true,
+                LastDiagnostic: lastDiag,
+                ModeResults: modeResults,
+                PreferredVerifiedProfile: EncodingProfileMode.LegacyCompatible,
+                ProfileCompatibilityWarning: warnings.Count > 0 ? string.Join(" ", warnings) : null);
         }
 
         return new EncoderCapability(
             enc.Id, enc.Label, enc.Family, lastGpu?.Vendor ?? "VAAPI", lastGpu?.Name ?? "VAAPI device", lastGpu?.RenderNode,
             true, lastStatus, false, false, lastError ?? "No VAAPI render node supports this codec.", now, version,
-            false, null, lastCorrective);
+            false, null, lastCorrective,
+            MinimalInitVerified: anyMinimalOk,
+            LegacyProfileVerified: false,
+            CompatibleProfileVerified: false,
+            LastDiagnostic: lastDiag,
+            ModeResults: modeResults);
     }
 
     public static string[] BuildProbeArgs(Encoder enc, Mode mode, bool highBit, string? vaapiDevice)
@@ -486,13 +722,14 @@ public sealed class EncoderCapabilityService
         EncodingProfileMode profileMode = EncodingProfileMode.LegacyCompatible)
     {
         var preset = EncodingPlan.Preset(enc, mode, bitDepth, profileMode);
+        var initArgs = EncodingPlan.BuildHardwareInitArgs(enc, vaapiDevice, hardwareDeviceId);
         if (enc.Family == "vaapi")
         {
             var uploadFmt = EncodingPlan.VaapiUploadFormat(enc, bitDepth >= 10);
             return
             [
                 "-hide_banner", "-v", "error",
-                "-vaapi_device", vaapiDevice ?? "",
+                ..initArgs,
                 "-f", "lavfi", "-i", "color=size=320x240:rate=25",
                 "-frames:v", "3",
                 "-vf", $"format={uploadFmt},hwupload",
@@ -505,6 +742,7 @@ public sealed class EncoderCapabilityService
         return
         [
             "-hide_banner", "-v", "error",
+            ..initArgs,
             "-f", "lavfi", "-i", "color=size=320x240:rate=25",
             "-frames:v", "3",
             ..preset,
@@ -802,7 +1040,12 @@ public sealed class EncoderCapabilityService
         cts.CancelAfter(timeout);
         try
         {
-            using var p = new Process { StartInfo = Tools.StartInfo(ffmpegPath, args) };
+            var probeDir = Path.GetDirectoryName(ffmpegPath) ?? "";
+            var siblingProbe = Path.Combine(probeDir, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+            using var p = new Process
+            {
+                StartInfo = Tools.StartInfo(ffmpegPath, args, explicitFfmpegPath: ffmpegPath, explicitFfprobePath: File.Exists(siblingProbe) ? siblingProbe : null)
+            };
             p.Start();
             var stdout = p.StandardOutput.ReadToEndAsync();
             var stderr = p.StandardError.ReadToEndAsync();

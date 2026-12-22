@@ -4,13 +4,13 @@
              x:Class="Isuru.VC.Desktop.Views.FfmpegCompatibilityView"
              x:DataType="vm:FfmpegCompatibilityViewModel">
   <StackPanel Spacing="12">
-    <!-- Clean-machine Missing Private FFmpeg callout -->
+    <!-- Missing FFmpeg callout -->
     <Border Classes="warning" IsVisible="{Binding IsFfmpegMissing}">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
         <StackPanel Spacing="2" VerticalAlignment="Center">
-          <TextBlock FontWeight="Bold" Foreground="{DynamicResource WarningFgBrush}" Text="Missing Private FFmpeg &amp; FFprobe" />
+          <TextBlock FontWeight="Bold" Foreground="{DynamicResource WarningFgBrush}" Text="No Active FFmpeg &amp; FFprobe Found" />
           <TextBlock Foreground="{DynamicResource WarningFgBrush}" TextWrapping="Wrap" FontSize="12"
-                     Text="Isuru's VC uses strictly private application-managed FFmpeg builds (never system PATH). Install a verified compatible FFmpeg pair below or import a local build into the private store." />
+                     Text="Install a compatible private FFmpeg pair, install system FFmpeg via your OS package manager (recommended on Linux for VAAPI/QSV), or import a custom folder below." />
         </StackPanel>
         <Button Grid.Column="1" Classes="primary" Content="Install Compatible FFmpeg"
                 Command="{Binding InstallCompatibleFfmpegCommand}"
@@ -22,8 +22,8 @@
       <StackPanel Spacing="12">
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
           <StackPanel Spacing="2">
-            <TextBlock Classes="h2" Text="FFmpeg Compatibility &amp; Smart Updates (Private Only)" />
-            <TextBlock Classes="muted" Text="Selects the newest verified private FFmpeg build compatible with your GPU and drivers. Excluded from Update All." TextWrapping="Wrap" />
+            <TextBlock Classes="h2" Text="FFmpeg Compatibility &amp; Smart Selection (Hybrid)" />
+            <TextBlock Classes="muted" Text="Compares Private, System, Custom, and trusted builds by real GPU hardware support. Strictly excluded from Update All." TextWrapping="Wrap" />
           </StackPanel>
           <Border Classes="subtle" Padding="10,5" VerticalAlignment="Top">
             <TextBlock FontWeight="SemiBold" FontSize="12" Text="{Binding StageLabel}" />
@@ -106,13 +106,17 @@
 
         <!-- Action Buttons (Wrapping cleanly across all window sizes) -->
         <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
-          <Button Classes="primary" Content="Install Compatible FFmpeg" Command="{Binding InstallCompatibleFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Classes="primary" Content="Compare Private vs System" Command="{Binding ComparePrivateAndSystemCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Use System FFmpeg" Command="{Binding SwitchToSystemFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Use Private FFmpeg" Command="{Binding SwitchToPrivateFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install / Update System FFmpeg" Command="{Binding InstallOrUpdateSystemFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install Private FFmpeg" Command="{Binding InstallCompatibleFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Detect Best Build" Command="{Binding DetectBestCompatibleBuildCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Download &amp; Test" Command="{Binding DownloadAndTestSelectedCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Test Current Installation" Command="{Binding TestCurrentInstallationCommand}" IsEnabled="{Binding IsIdle}" />
-          <Button Content="Import Private FFmpeg Folder" Click="SelectCustomFfmpeg_Click" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Import Custom FFmpeg Folder" Click="SelectCustomFfmpeg_Click" IsEnabled="{Binding IsIdle}" />
           <Button Content="Restore Previous Version" Command="{Binding RestorePreviousVersionCommand}" IsEnabled="{Binding CanRestorePrevious}" />
-          <Button Content="Open Private Folder" Command="{Binding OpenInstallationFolderCommand}" />
+          <Button Content="Open Folder" Command="{Binding OpenInstallationFolderCommand}" />
           <Button Content="Copy Compatibility Report" Click="CopyReport_Click" />
           <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" />
         </WrapPanel>

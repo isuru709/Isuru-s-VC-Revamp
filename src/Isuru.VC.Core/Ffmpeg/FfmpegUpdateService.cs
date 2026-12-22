@@ -169,6 +169,87 @@ public sealed class FfmpegRollbackService
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Imported private FFmpeg {privateInst.ShortVersion}.");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Imported and activated private FFmpeg {privateInst.ShortVersion}.", active, valReport, null);
     }
+
+    public async Task<FfmpegUpdateResult> SwitchToSystemFfmpegAsync(
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
+    {
+        using var lease = opLock.AcquireUpdateLease("Switch to system FFmpeg");
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Verifying system FFmpeg + FFprobe pair…");
+        var sys = await installService.ResolveSystemPairAsync(token);
+        if (sys is not { IsValidPair: true })
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "No verified system FFmpeg + FFprobe pair found. Use 'Install / Update System FFmpeg' to install it via your OS package manager.",
+                installService.GetCachedActive(), null, null);
+
+        var manifest = installService.LoadManifest();
+        manifest.PreferSystemFfmpeg = true;
+        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SwitchToSystem", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
+            $"Switched active FFmpeg to verified system pair ({sys.FfmpegPath}). Private installations preserved."));
+        manifest.Save(installService.AppDataDir);
+
+        installService.InvalidateCache();
+        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to System ({sys.ShortVersion}).");
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to verified system FFmpeg {sys.ShortVersion} ({sys.FfmpegPath}).", active, null, null);
+    }
+
+    public async Task<FfmpegUpdateResult> SwitchToPrivateFfmpegAsync(
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
+    {
+        using var lease = opLock.AcquireUpdateLease("Switch to private FFmpeg");
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Verifying private managed FFmpeg + FFprobe pair…");
+        var manifest = installService.LoadManifest();
+        var priv = await installService.ResolvePrivatePairAsync(manifest, token);
+        if (priv is not { IsValidPair: true })
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "No verified private FFmpeg installation is present. Download a candidate or import a custom FFmpeg folder first.",
+                installService.GetCachedActive(), null, null);
+
+        manifest.PreferSystemFfmpeg = false;
+        manifest.ActiveBuildId = priv.BuildId;
+        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SwitchToPrivate", priv.BuildId, priv.ShortVersion, priv.InstallSource, true,
+            $"Switched active FFmpeg to private build {priv.ShortVersion}."));
+        manifest.Save(installService.AppDataDir);
+
+        installService.InvalidateCache();
+        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to Private ({priv.ShortVersion}).");
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to private FFmpeg {priv.ShortVersion}.", active, null, null);
+    }
+
+    public async Task<FfmpegUpdateResult> InstallOrUpdateSystemFfmpegAsync(
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
+    {
+        using var lease = opLock.AcquireUpdateLease("Install/Update system FFmpeg");
+        var pkgSvc = new SystemPackageManagerService();
+        var pm = pkgSvc.DetectPackageManager();
+        if (pm == SystemPackageManagerKind.None)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "No supported system package manager found on this OS.", installService.GetCachedActive(), null, null);
+
+        onStage?.Invoke(FfmpegOperationStage.Downloading, $"Installing/updating system FFmpeg via {pm} (authorization prompt may appear)…");
+        var res = await pkgSvc.InstallOrUpgradeToolAsync(ManagedMediaTool.Ffmpeg, upgradeOnly: false, token);
+        if (!res.Success)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, res.Message, installService.GetCachedActive(), null, null);
+
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Validating newly installed system FFmpeg + FFprobe pair…");
+        var sys = await installService.ResolveSystemPairAsync(token);
+        if (sys is not { IsValidPair: true })
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "System package command succeeded, but paired ffmpeg + ffprobe could not be verified.", installService.GetCachedActive(), null, null);
+
+        var manifest = installService.LoadManifest();
+        manifest.PreferSystemFfmpeg = true;
+        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SystemInstall", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
+            $"Installed/updated system FFmpeg {sys.ShortVersion} via {pm}."));
+        manifest.Save(installService.AppDataDir);
+
+        installService.InvalidateCache();
+        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        onStage?.Invoke(FfmpegOperationStage.Completed, $"System FFmpeg {sys.ShortVersion} verified and active.");
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"System FFmpeg {sys.ShortVersion} installed via {pm} and activated.", active, null, null);
+    }
 }
 
 /// <summary>

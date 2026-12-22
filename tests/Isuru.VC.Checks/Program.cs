@@ -145,10 +145,25 @@ try
     Check(loadedSettings.Theme == "Light" && loadedSettings.Format == "mkv" && loadedSettings.EncoderId == "libx265" && loadedSettings.Mode == Mode.Quality && loadedSettings.Fragments == 8, "AppSettings round-trip save/load");
     Check(!rawSettingsJson.Contains("cookie", StringComparison.OrdinalIgnoreCase) && !rawSettingsJson.Contains("api_key", StringComparison.OrdinalIgnoreCase), "AppSettings never persists cookies or API keys");
 
-    // Stage 2–12 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins, private tools & Update All invariance)
+    // Stage 2–15 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins, private/hybrid tools, Update All invariance, legacy execution & 10-layer GPU probing)
     await Isuru.VC.Checks.Stage2To12Tests.RunUnitTestsAsync(root);
     await Isuru.VC.Checks.Stage12CompatibilityTests.RunUnitTestsAsync(Check);
     await Isuru.VC.Checks.Stage12PrivateToolsTests.RunUnitTestsAsync(Check);
+    await Isuru.VC.Checks.Stage15HybridAndHardwareTests.RunUnitTestsAsync(Check);
+
+    if (args.Contains("--live-python"))
+    {
+        var pyRoot = Path.Combine(root, "live-python-test");
+        var pyReg = new Isuru.VC.Core.Dependencies.ManagedToolRegistry(pyRoot, Isuru.VC.Core.Dependencies.DependencyResolutionMode.PrivateOnly);
+        pyReg.EnsureDirectoryStructure();
+        var mpvCfg = new Isuru.VC.Core.Player.MpvConfigurationService(pyReg.MpvConfigDir);
+        var inst = new Isuru.VC.Core.Dependencies.ManagedDependencyInstaller(pyReg, mpvCfg, new Isuru.VC.Core.Player.MpvPluginManager(mpvCfg), new Isuru.VC.Core.Dependencies.DependencyOperationLock());
+        var pyRes = await inst.InstallOrUpdateAsync(Isuru.VC.Core.Dependencies.ManagedMediaTool.Python);
+        Check(pyRes.Success, $"Live Private Python install succeeded: {pyRes.Outcome} | {pyRes.Version} | {pyRes.Message}");
+        var valRes = await pyReg.ResolveAndValidateAsync(Isuru.VC.Core.Dependencies.ManagedMediaTool.Python);
+        Check(valRes.Status == Isuru.VC.Core.Dependencies.ManagedToolStatus.Installed && valRes.Version.StartsWith("Python 3.12", StringComparison.OrdinalIgnoreCase),
+            $"Live Private Python validated post-activation: {valRes.Version} at {valRes.ExecutablePath}");
+    }
 
     if (args.Contains("--media"))
     {

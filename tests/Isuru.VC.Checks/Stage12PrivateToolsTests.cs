@@ -26,7 +26,7 @@ public static class Stage12PrivateToolsTests
         try
         {
             var cleanAppData = Path.Combine(tmp, "clean-appdata");
-            var cleanReg = new ManagedToolRegistry(cleanAppData);
+            var cleanReg = new ManagedToolRegistry(cleanAppData, DependencyResolutionMode.PrivateOnly);
             cleanReg.EnsureDirectoryStructure();
             ManagedToolRegistry.SetDefault(cleanReg);
             Tools.SetActiveFfmpegInstallation(null);
@@ -235,7 +235,7 @@ public static class Stage12PrivateToolsTests
                     var cmd = string.Join(' ', args);
                     if (cmd.Contains("h264_nvenc") && !cmd.Contains("-preset")) // minimal init!
                         return Task.FromResult((0, "", "", false));
-                    if (cmd.Contains("h264_nvenc") && cmd.Contains("-preset p3"))
+                    if (cmd.Contains("h264_nvenc") && cmd.Contains("-preset"))
                         return Task.FromResult((1, "", "invalid preset p3 for legacy build", false));
                     return Task.FromResult((0, "", "", false));
                 },

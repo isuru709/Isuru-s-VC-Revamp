@@ -6,6 +6,21 @@ using Isuru.VC.Core.Ffmpeg;
 
 namespace Isuru.VC.Core.Dependencies;
 
+public enum DependencyResolutionMode
+{
+    HybridAutomatic,
+    PrivateOnly,
+    SystemPreferred
+}
+
+public enum ToolInstallSource
+{
+    Missing,
+    Private,
+    System,
+    Custom
+}
+
 public enum ManagedMediaTool
 {
     Ffmpeg,
@@ -36,7 +51,11 @@ public sealed record ManagedToolResolution(
     string Sha256,
     string InstallDirectory,
     bool HasRollback,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    ToolInstallSource ActiveSource = ToolInstallSource.Missing,
+    string? AlternativePath = null,
+    ToolInstallSource AlternativeSource = ToolInstallSource.Missing,
+    string? FallbackReason = null);
 
 public sealed record PrivateToolMetadata(
     string ToolId,
@@ -72,7 +91,13 @@ public static class SystemUtilityResolver
         "groups",
         "dpkg",
         "rpm",
-        "pacman"
+        "pacman",
+        "apt-get",
+        "dnf",
+        "zypper",
+        "winget",
+        "pipx",
+        "usermod"
     };
 
     public static bool IsAllowedSystemUtility(string name) => AllowedSystemUtilities.Contains(name.Trim());
@@ -110,10 +135,12 @@ public static class SystemUtilityResolver
 }
 
 /// <summary>
-/// Strict private application-managed tool registry.
-/// Resolves media applications (FFmpeg, FFprobe, yt-dlp, Deno, mpv, Python, ffsubsync)
-/// EXCLUSIVELY from the application's private IsuruVC/tools/ directory tree.
-/// Never falls back to system PATH, /usr/bin, ~/.local/bin, ~/.deno/bin, Program Files, WinGet, pipx, Snap, or Flatpak.
+/// Hybrid application-managed & trusted system tool registry.
+/// Default mode is HybridAutomatic: prefers a validated private installation under IsuruVC/tools/,
+/// and falls back seamlessly to a validated trusted system-installed equivalent when the private
+/// installation is missing, broken, or incompatible.
+/// Optional PrivateOnly and SystemPreferred modes are also supported.
+/// Never searches untrusted current-working-directory or temporary paths.
 /// </summary>
 public sealed class ManagedToolRegistry
 {
@@ -122,10 +149,17 @@ public sealed class ManagedToolRegistry
     public static ManagedToolRegistry Default { get; private set; } = new();
 
     public string AppDataRoot { get; }
+    public DependencyResolutionMode ResolutionMode { get; set; } = DependencyResolutionMode.HybridAutomatic;
+    private readonly IReadOnlyList<string>? systemSearchDirectoriesOverride;
 
-    public ManagedToolRegistry(string? appDataRoot = null)
+    public ManagedToolRegistry(
+        string? appDataRoot = null,
+        DependencyResolutionMode resolutionMode = DependencyResolutionMode.HybridAutomatic,
+        IReadOnlyList<string>? systemSearchDirectoriesOverride = null)
     {
         AppDataRoot = Path.GetFullPath(appDataRoot ?? AppConstants.DefaultAppDataDirectory());
+        ResolutionMode = resolutionMode;
+        this.systemSearchDirectoriesOverride = systemSearchDirectoriesOverride;
     }
 
     public static void SetDefault(ManagedToolRegistry registry) => Default = registry;
@@ -288,16 +322,198 @@ public sealed class ManagedToolRegistry
         return null;
     }
 
+    /// <summary>
+    /// Fast synchronous resolution honoring the configured DependencyResolutionMode
+    /// (HybridAutomatic default, PrivateOnly, or SystemPreferred).
+    /// Performs basic architecture/permission sanity checks so broken private binaries
+    /// can immediately fall back to a trusted system executable in HybridAutomatic mode.
+    /// </summary>
+    public string? FindExecutable(ManagedMediaTool tool, DependencyResolutionMode? modeOverride = null)
+    {
+        var mode = modeOverride ?? ResolutionMode;
+
+        if (mode == DependencyResolutionMode.PrivateOnly)
+            return FindPrivateExecutable(tool);
+
+        if (mode == DependencyResolutionMode.SystemPreferred)
+        {
+            var sysFirst = FindSystemExecutable(tool);
+            if (sysFirst != null && ValidateBinaryArchitecture(sysFirst).Ok)
+                return sysFirst;
+            var privFallback = FindPrivateExecutable(tool);
+            if (privFallback != null && ValidateBinaryArchitecture(privFallback).Ok)
+                return privFallback;
+            return null;
+        }
+
+        // HybridAutomatic (default): prefer valid private executable, fall back to trusted system executable.
+        var priv = FindPrivateExecutable(tool);
+        if (priv != null && ValidateBinaryArchitecture(priv).Ok)
+            return priv;
+
+        var sys = FindSystemExecutable(tool);
+        if (sys != null && ValidateBinaryArchitecture(sys).Ok)
+            return sys;
+
+        return null;
+    }
+
+    /// <summary>
+    /// Searches ONLY explicit trusted absolute system/user-tool directories (never CWD, ".", or /tmp;
+    /// and never user-writable home directories when running with elevated root privileges).
+    /// </summary>
+    public string? FindSystemExecutable(ManagedMediaTool tool)
+    {
+        var dirs = GetTrustedSystemSearchDirectories();
+        var names = SystemCandidateExecutableNames(tool);
+
+        foreach (var dir in dirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            string fullDir;
+            try { fullDir = Path.GetFullPath(dir.Trim('"')); } catch { continue; }
+            if (!Directory.Exists(fullDir)) continue;
+            if (IsInsideRoot(fullDir, AppDataRoot)) continue;
+
+            foreach (var name in names)
+            {
+                try
+                {
+                    var candidate = Path.Combine(fullDir, name);
+                    if (File.Exists(candidate) && FfmpegInstallationService.HasExecutablePermission(candidate))
+                    {
+                        var fullCandidate = Path.GetFullPath(candidate);
+                        // For FFmpeg/FFprobe pairs, require sibling pair in the same directory so binaries are never mixed!
+                        if (tool == ManagedMediaTool.Ffmpeg)
+                        {
+                            var siblingProbe = Path.Combine(fullDir, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+                            if (!File.Exists(siblingProbe) || !FfmpegInstallationService.HasExecutablePermission(siblingProbe))
+                                continue;
+                        }
+                        else if (tool == ManagedMediaTool.Ffprobe)
+                        {
+                            var siblingFfmpeg = Path.Combine(fullDir, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+                            if (!File.Exists(siblingFfmpeg) || !FfmpegInstallationService.HasExecutablePermission(siblingFfmpeg))
+                                continue;
+                        }
+
+                        return fullCandidate;
+                    }
+                }
+                catch { }
+            }
+        }
+        return null;
+    }
+
+    public IReadOnlyList<string> GetTrustedSystemSearchDirectories()
+    {
+        if (systemSearchDirectoriesOverride != null)
+            return systemSearchDirectoriesOverride;
+
+        var list = new List<string>();
+        bool elevated = Environment.IsPrivilegedProcess;
+
+        if (OperatingSystem.IsLinux())
+        {
+            list.Add("/usr/bin");
+            list.Add("/usr/local/bin");
+            list.Add("/bin");
+            if (!elevated)
+            {
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrWhiteSpace(home))
+                {
+                    list.Add(Path.Combine(home, ".local", "bin"));
+                    list.Add(Path.Combine(home, ".deno", "bin"));
+                    list.Add(Path.Combine(home, ".cargo", "bin"));
+                }
+            }
+            return list;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            if (!string.IsNullOrWhiteSpace(localApp))
+                list.Add(Path.Combine(localApp, "Microsoft", "WinGet", "Links"));
+
+            if (!string.IsNullOrWhiteSpace(pf))
+            {
+                list.Add(Path.Combine(pf, "ffmpeg", "bin"));
+                list.Add(Path.Combine(pf, "mpv"));
+                list.Add(Path.Combine(pf, "yt-dlp"));
+            }
+            if (!string.IsNullOrWhiteSpace(pfx86))
+                list.Add(Path.Combine(pfx86, "ffmpeg", "bin"));
+
+            if (!string.IsNullOrWhiteSpace(home))
+            {
+                list.Add(Path.Combine(home, ".deno", "bin"));
+                list.Add(Path.Combine(home, ".local", "bin"));
+            }
+
+            // Include absolute trusted PATH entries (excluding CWD, ".", Temp, and user appdata private store)
+            var cwd = Path.GetFullPath(Environment.CurrentDirectory);
+            var temp = Path.GetFullPath(Path.GetTempPath());
+            foreach (var raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var d = raw.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(d) || d == "." || !Path.IsPathRooted(d)) continue;
+                try
+                {
+                    var full = Path.GetFullPath(d);
+                    if (full.Equals(cwd, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsInsideRoot(full, temp) || IsInsideRoot(full, AppDataRoot)) continue;
+                    if (!list.Contains(full, StringComparer.OrdinalIgnoreCase))
+                        list.Add(full);
+                }
+                catch { }
+            }
+        }
+
+        return list;
+    }
+
+    public static string[] SystemCandidateExecutableNames(ManagedMediaTool tool)
+    {
+        bool win = OperatingSystem.IsWindows();
+        return tool switch
+        {
+            ManagedMediaTool.Ffmpeg => [win ? "ffmpeg.exe" : "ffmpeg"],
+            ManagedMediaTool.Ffprobe => [win ? "ffprobe.exe" : "ffprobe"],
+            ManagedMediaTool.YtDlp => [win ? "yt-dlp.exe" : "yt-dlp"],
+            ManagedMediaTool.Deno => [win ? "deno.exe" : "deno"],
+            ManagedMediaTool.Mpv => [win ? "mpv.exe" : "mpv"],
+            ManagedMediaTool.Python => win ? ["python.exe", "python3.exe"] : ["python3", "python"],
+            ManagedMediaTool.Ffsubsync => [win ? "ffsubsync.exe" : "ffsubsync"],
+            _ => []
+        };
+    }
+
     public string RequirePrivateExecutable(ManagedMediaTool tool)
         => FindPrivateExecutable(tool)
            ?? throw new InvalidOperationException($"Private {DisplayName(tool)} is not installed. Open '05 Tools & Plugins' to install it.");
 
+    public string RequireExecutable(ManagedMediaTool tool, DependencyResolutionMode? modeOverride = null)
+        => FindExecutable(tool, modeOverride)
+           ?? throw new InvalidOperationException($"{DisplayName(tool)} is not installed (mode: {modeOverride ?? ResolutionMode}). Open '05 Tools & Plugins' to install it.");
+
     /// <summary>
     /// Full resolution with existence, permission, platform/architecture binary check,
-    /// and actual --version execution. Failed version checks return Broken (never Installed).
+    /// and actual --version execution across Private and (when allowed) trusted System installations.
+    /// Failed version checks return Broken (never Installed) and trigger verified fallback in HybridAutomatic mode.
     /// </summary>
-    public async Task<ManagedToolResolution> ResolveAndValidateAsync(ManagedMediaTool tool, CancellationToken token = default)
+    public async Task<ManagedToolResolution> ResolveAndValidateAsync(
+        ManagedMediaTool tool,
+        CancellationToken token = default,
+        DependencyResolutionMode? modeOverride = null)
     {
+        var mode = modeOverride ?? ResolutionMode;
         var id = ToolId(tool);
         var name = DisplayName(tool);
         var arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
@@ -308,39 +524,126 @@ public sealed class ManagedToolRegistry
                 : ActiveDir(tool);
         bool hasRollback = HasRollbackAvailable(tool);
 
-        var exePath = FindPrivateExecutable(tool);
-        if (string.IsNullOrWhiteSpace(exePath))
+        var privRes = await ValidateSingleCandidateAsync(tool, FindPrivateExecutable(tool), FindRawFileIgnoringPermissions(tool), ToolInstallSource.Private, installDir, hasRollback, token);
+        if (mode == DependencyResolutionMode.PrivateOnly)
+            return privRes;
+
+        var sysPath = FindSystemExecutable(tool);
+        var sysRes = sysPath != null
+            ? await ValidateSingleCandidateAsync(tool, sysPath, sysPath, ToolInstallSource.System, Path.GetDirectoryName(sysPath) ?? "", hasRollback, token)
+            : null;
+
+        if (mode == DependencyResolutionMode.SystemPreferred)
         {
-            // Distinguish missing vs broken (exists without execute bit or corrupt metadata)
-            var rawCandidate = FindRawFileIgnoringPermissions(tool);
-            if (rawCandidate != null)
+            if (sysRes is { Status: ManagedToolStatus.Installed })
             {
-                return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Broken, rawCandidate, "Broken", arch, "", installDir, hasRollback,
-                    $"Private {name} exists at '{rawCandidate}' but is missing execute permission or is damaged. Click Repair.");
+                return sysRes with
+                {
+                    AlternativePath = privRes.Status == ManagedToolStatus.Installed ? privRes.ExecutablePath : null,
+                    AlternativeSource = privRes.Status == ManagedToolStatus.Installed ? ToolInstallSource.Private : ToolInstallSource.Missing,
+                    FallbackReason = null
+                };
             }
-            return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Missing, null, "Not installed", arch, "", installDir, hasRollback,
-                $"Private {name} is not installed yet. Click Install.");
+            if (privRes.Status == ManagedToolStatus.Installed)
+            {
+                var reason = sysRes == null
+                    ? $"System {name} not installed — using private application-managed installation."
+                    : $"System {name} failed validation ({sysRes.ErrorMessage}) — using private installation.";
+                return privRes with
+                {
+                    AlternativePath = sysRes?.ExecutablePath,
+                    AlternativeSource = sysRes != null ? ToolInstallSource.System : ToolInstallSource.Missing,
+                    FallbackReason = reason
+                };
+            }
+            return sysRes ?? privRes;
         }
 
-        // Validate platform & CPU architecture via binary header (allows text/shebang scripts like ffsubsync)
+        // HybridAutomatic (default): prefer verified private installation; fall back cleanly to verified system installation.
+        if (privRes.Status == ManagedToolStatus.Installed)
+        {
+            // Special awareness: if FFmpeg is explicitly pinned to a system installation in Tools or manifest, reflect that!
+            if (tool is ManagedMediaTool.Ffmpeg or ManagedMediaTool.Ffprobe)
+            {
+                var pinned = Tools.GetActiveFfmpegInstallation();
+                if (pinned is { IsValidPair: true, IsApplicationManaged: false } && sysRes is { Status: ManagedToolStatus.Installed })
+                {
+                    return sysRes with
+                    {
+                        AlternativePath = privRes.ExecutablePath,
+                        AlternativeSource = ToolInstallSource.Private,
+                        FallbackReason = "System FFmpeg selected for better hardware/driver compatibility (private build preserved)."
+                    };
+                }
+            }
+
+            return privRes with
+            {
+                AlternativePath = sysRes is { Status: ManagedToolStatus.Installed } ? sysRes.ExecutablePath : null,
+                AlternativeSource = sysRes is { Status: ManagedToolStatus.Installed } ? ToolInstallSource.System : ToolInstallSource.Missing,
+                FallbackReason = null
+            };
+        }
+
+        if (sysRes is { Status: ManagedToolStatus.Installed })
+        {
+            var reason = privRes.Status == ManagedToolStatus.Broken
+                ? $"Private {name} is broken/incompatible ({privRes.ErrorMessage}) — using verified system installation."
+                : $"Private {name} is not installed — using verified system installation.";
+            return sysRes with
+            {
+                AlternativePath = privRes.ExecutablePath,
+                AlternativeSource = privRes.ExecutablePath != null ? ToolInstallSource.Private : ToolInstallSource.Missing,
+                FallbackReason = reason
+            };
+        }
+
+        // Neither private nor system worked: return most actionable failure.
+        return privRes.Status == ManagedToolStatus.Broken ? privRes : (sysRes ?? privRes);
+    }
+
+    private async Task<ManagedToolResolution> ValidateSingleCandidateAsync(
+        ManagedMediaTool tool,
+        string? exePath,
+        string? rawPathIgnoringPerms,
+        ToolInstallSource source,
+        string defaultDir,
+        bool hasRollback,
+        CancellationToken token)
+    {
+        var id = ToolId(tool);
+        var name = DisplayName(tool);
+        var arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        var srcLabel = source == ToolInstallSource.System ? "System" : "Private";
+
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            if (rawPathIgnoringPerms != null)
+            {
+                return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Broken, rawPathIgnoringPerms, "Broken", arch, "", defaultDir, hasRollback,
+                    $"{srcLabel} {name} exists at '{rawPathIgnoringPerms}' but is missing execute permission or is damaged.", source);
+            }
+            return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Missing, null, "Not installed", arch, "", defaultDir, hasRollback,
+                $"{srcLabel} {name} is not installed yet. Click Install.", ToolInstallSource.Missing);
+        }
+
         var (archOk, archErr) = ValidateBinaryArchitecture(exePath);
         if (!archOk)
         {
             return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Broken, exePath, "Wrong architecture", arch,
-                FfmpegInstallationService.ComputeFileSha256(exePath), Path.GetDirectoryName(exePath) ?? installDir, hasRollback, archErr);
+                FfmpegInstallationService.ComputeFileSha256(exePath), Path.GetDirectoryName(exePath) ?? defaultDir, hasRollback, archErr, source);
         }
 
-        // Execute actual version check with controlled private child-process environment!
         var (ok, verLine, err) = await ProbeToolVersionAsync(tool, exePath, token);
         var sha = FfmpegInstallationService.ComputeFileSha256(exePath);
         if (!ok)
         {
             return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Broken, exePath, "Broken", arch, sha,
-                Path.GetDirectoryName(exePath) ?? installDir, hasRollback, err ?? $"{name} version command failed.");
+                Path.GetDirectoryName(exePath) ?? defaultDir, hasRollback, err ?? $"{name} version command failed.", source);
         }
 
         return new ManagedToolResolution(tool, id, name, ManagedToolStatus.Installed, exePath, verLine, arch, sha,
-            Path.GetDirectoryName(exePath) ?? installDir, hasRollback, null);
+            Path.GetDirectoryName(exePath) ?? defaultDir, hasRollback, null, source);
     }
 
     public bool HasRollbackAvailable(ManagedMediaTool tool)
@@ -360,34 +663,64 @@ public sealed class ManagedToolRegistry
     }
 
     /// <summary>
-    /// Configures child-process environment so managed tools resolve ONLY private companion tools
-    /// (private FFmpeg/FFprobe, private Deno, private yt-dlp, private Python/ffsubsync) without
-    /// modifying the user's global OS environment.
+    /// Stage 11: Safe per-process child environment based on resolved dependency configuration.
+    /// - Sets explicit FFMPEG_BINARY and FFPROBE_BINARY (allowing staged candidate overrides so
+    ///   staged tests never accidentally invoke the currently active FFmpeg).
+    /// - Places resolved active tool directories first on child PATH, followed by trusted OS
+    ///   utility directories (/usr/local/bin:/usr/bin:/bin on Linux; System32 on Windows) so
+    ///   system-fallback tools and OS helpers function reliably without modifying global PATH.
+    /// - Sets LIBVA_DRIVERS_PATH dynamically if unset; NEVER forces one LIBVA_DRIVER_NAME globally
+    ///   on hybrid Intel+AMD systems.
     /// </summary>
-    public void ConfigureChildProcessEnvironment(ProcessStartInfo psi)
+    public void ConfigureChildProcessEnvironment(
+        ProcessStartInfo psi,
+        string? explicitFfmpegPath = null,
+        string? explicitFfprobePath = null)
     {
-        var privateDirs = new List<string>();
-        foreach (var t in new[] { ManagedMediaTool.Ffmpeg, ManagedMediaTool.YtDlp, ManagedMediaTool.Deno, ManagedMediaTool.Mpv, ManagedMediaTool.Python, ManagedMediaTool.Ffsubsync })
+        var pathDirs = new List<string>();
+        var isPrivateLaunch = !string.IsNullOrWhiteSpace(psi.FileName) && IsInsideRoot(psi.FileName, AppDataRoot);
+
+        // If an explicit staged candidate binary is being tested, put its directory first and pin FFMPEG/FFPROBE_BINARY to it!
+        if (!string.IsNullOrWhiteSpace(explicitFfmpegPath))
         {
-            var exe = FindPrivateExecutable(t);
-            if (!string.IsNullOrWhiteSpace(exe))
-            {
-                var dir = Path.GetDirectoryName(exe);
-                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir) && !privateDirs.Contains(dir, StringComparer.Ordinal))
-                    privateDirs.Add(dir);
-            }
+            var dir = Path.GetDirectoryName(explicitFfmpegPath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                pathDirs.Add(dir);
+            psi.Environment["FFMPEG_BINARY"] = explicitFfmpegPath;
+        }
+        if (!string.IsNullOrWhiteSpace(explicitFfprobePath))
+            psi.Environment["FFPROBE_BINARY"] = explicitFfprobePath;
+
+        var activeFfmpeg = explicitFfmpegPath ?? Tools.GetActiveFfmpegInstallation()?.FfmpegPath ?? FindExecutable(ManagedMediaTool.Ffmpeg);
+        var activeFfprobe = explicitFfprobePath ?? Tools.GetActiveFfmpegInstallation()?.FfprobePath ?? FindExecutable(ManagedMediaTool.Ffprobe);
+        if (!string.IsNullOrWhiteSpace(activeFfmpeg)) psi.Environment["FFMPEG_BINARY"] = activeFfmpeg;
+        if (!string.IsNullOrWhiteSpace(activeFfprobe)) psi.Environment["FFPROBE_BINARY"] = activeFfprobe;
+
+        // Add resolved active directories for companion media tools
+        foreach (var candidateExe in new[]
+        {
+            activeFfmpeg,
+            FindExecutable(ManagedMediaTool.YtDlp),
+            FindExecutable(ManagedMediaTool.Deno),
+            FindExecutable(ManagedMediaTool.Mpv),
+            FindExecutable(ManagedMediaTool.Python),
+            FindExecutable(ManagedMediaTool.Ffsubsync)
+        })
+        {
+            if (string.IsNullOrWhiteSpace(candidateExe)) continue;
+            var dir = Path.GetDirectoryName(candidateExe);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir) && !pathDirs.Contains(dir, StringComparer.Ordinal))
+                pathDirs.Add(dir);
         }
 
-        var ffExe = FindPrivateExecutable(ManagedMediaTool.Ffmpeg);
-        var fpExe = FindPrivateExecutable(ManagedMediaTool.Ffprobe);
-        if (!string.IsNullOrWhiteSpace(ffExe)) psi.Environment["FFMPEG_BINARY"] = ffExe;
-        if (!string.IsNullOrWhiteSpace(fpExe)) psi.Environment["FFPROBE_BINARY"] = fpExe;
+        // Isolate private Python invocations without breaking system Python or external helper utilities
+        if (isPrivateLaunch)
+        {
+            psi.Environment["PYTHONNOUSERSITE"] = "1";
+            psi.Environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1";
+        }
 
-        // Isolate private Python invocations from system user-site packages
-        psi.Environment["PYTHONNOUSERSITE"] = "1";
-        psi.Environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1";
-
-        // On Linux, help portable private FFmpeg builds locate host OS VA-API driver .so directories across distros/architectures
+        // On Linux, discover VA-API driver directories dynamically if unset; NEVER force a single LIBVA_DRIVER_NAME globally
         if (OperatingSystem.IsLinux() && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("LIBVA_DRIVERS_PATH")))
         {
             var driDirs = FfmpegCompatibilityService.DiscoverGpuRuntimeLibraries()
@@ -400,27 +733,42 @@ public sealed class ManagedToolRegistry
                 psi.Environment["LIBVA_DRIVERS_PATH"] = string.Join(':', driDirs);
         }
 
-        // Build a controlled per-process PATH with ONLY private managed dirs (no system media dirs!)
-        // On Windows, keep System32 so OS DLLs resolve; on Linux, keep empty/private-only so system /usr/bin media binaries are never resolved via PATH.
+        // Retain trusted OS utility directories (never strip /usr/bin:/bin on Linux unless strictly PrivateOnly)
         if (OperatingSystem.IsWindows())
         {
             var sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            if (!string.IsNullOrWhiteSpace(sys32)) privateDirs.Add(sys32);
+            if (!string.IsNullOrWhiteSpace(sys32) && !pathDirs.Contains(sys32, StringComparer.OrdinalIgnoreCase))
+                pathDirs.Add(sys32);
         }
-        psi.Environment["PATH"] = string.Join(Path.PathSeparator, privateDirs);
+        else if (OperatingSystem.IsLinux() && ResolutionMode != DependencyResolutionMode.PrivateOnly)
+        {
+            foreach (var sysDir in new[] { "/usr/local/bin", "/usr/bin", "/bin" })
+            {
+                if (Directory.Exists(sysDir) && !pathDirs.Contains(sysDir, StringComparer.Ordinal))
+                    pathDirs.Add(sysDir);
+            }
+        }
+
+        psi.Environment["PATH"] = string.Join(Path.PathSeparator, pathDirs);
     }
 
     public static (bool Ok, string? Error) ValidateBinaryArchitecture(string filePath)
     {
         try
         {
-            var fi = new FileInfo(filePath);
-            if (!fi.Exists || fi.Length < 4)
-                return (false, "Executable is missing or empty.");
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                return (false, "Executable is missing.");
 
-            var header = new byte[Math.Min(512, (int)fi.Length)];
+            // Always read directly from the stream (following Linux symlinks such as python3 -> python3.12!)
+            // NEVER size the buffer with FileInfo.Length because on Linux FileInfo.Length of a symlink
+            // returns the length of the link target path string (e.g. 10 bytes for "python3.12"), not the ELF binary!
+            var header = new byte[512];
+            int bytesRead;
             using (var fs = File.OpenRead(filePath))
-                _ = fs.Read(header, 0, header.Length);
+                bytesRead = fs.Read(header, 0, header.Length);
+
+            if (bytesRead < 4)
+                return (false, "Executable is empty or truncated.");
 
             // Allow text/shebang scripts (e.g. private ffsubsync script inside private Python venv or test scripts)
             if (header[0] == (byte)'#' && header[1] == (byte)'!')
@@ -431,7 +779,7 @@ public sealed class ManagedToolRegistry
             if (OperatingSystem.IsLinux())
             {
                 // ELF header: 0x7F 'E' 'L' 'F', e_machine at offset 18 (little-endian uint16)
-                if (header.Length >= 20 && header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F')
+                if (bytesRead >= 20 && header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F')
                 {
                     ushort machine = BitConverter.ToUInt16(header, 18);
                     // EM_X86_64 = 62 (0x3E), EM_AARCH64 = 183 (0xB7)
@@ -448,12 +796,12 @@ public sealed class ManagedToolRegistry
 
             if (OperatingSystem.IsWindows())
             {
-                if (header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F')
+                if (bytesRead >= 4 && header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F')
                     return (false, "Wrong operating system binary: Linux ELF binary cannot run on Windows.");
-                if (header[0] == (byte)'M' && header[1] == (byte)'Z' && header.Length >= 64)
+                if (header[0] == (byte)'M' && header[1] == (byte)'Z' && bytesRead >= 64)
                 {
                     int peOffset = BitConverter.ToInt32(header, 60);
-                    if (peOffset > 0 && peOffset + 6 <= header.Length &&
+                    if (peOffset > 0 && peOffset + 6 <= bytesRead &&
                         header[peOffset] == (byte)'P' && header[peOffset + 1] == (byte)'E')
                     {
                         ushort machine = BitConverter.ToUInt16(header, peOffset + 4);
