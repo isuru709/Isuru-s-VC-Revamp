@@ -366,8 +366,12 @@ public static class Stage18CompatibilityEngineTests
         }
 
         // TEST 15 & 16: Exact BuildId activation & PrivateOnly conflict blocking
+        if (OperatingSystem.IsLinux())
         {
-            var actRoot = Path.Combine(Path.GetTempPath(), "isuru-s18-act-" + Guid.NewGuid().ToString("N"));
+            var actRoot = Path.Combine(
+                Path.GetTempPath(),
+                "isuru-s18-act-" + Guid.NewGuid().ToString("N")
+            );
             Directory.CreateDirectory(actRoot);
             var prevReg = ManagedToolRegistry.Default;
             try

@@ -159,10 +159,14 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         this.saveSettings = saveSettings;
 
         openSubtitles = new OpenSubtitlesProvider(
-            () => secrets.Get("opensubtitles_api_key"),
-            () => secrets.Get("opensubtitles_user"),
-            () => secrets.Get("opensubtitles_pass"));
-        subDl = new SubDlProvider(() => secrets.Get("subdl_api_key"));
+            () => OpenSubtitlesApiKey?.Trim(),
+            () => OpenSubtitlesUsername?.Trim(),
+            () => OpenSubtitlesPassword
+        );
+
+        subDl = new SubDlProvider(
+            () => SubDlApiKey?.Trim()
+        );
         localProvider = new LocalSubtitleProvider();
         searchService = new SubtitleSearchService([localProvider, openSubtitles, subDl]);
 
@@ -373,8 +377,53 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task SearchSubtitles()
     {
-        if (IsBusy) return;
+        if (IsBusy)
+            return;
+
+        bool openSubtitlesReady =
+            EnableOpenSubtitles &&
+            !string.IsNullOrWhiteSpace(OpenSubtitlesApiKey);
+
+        bool subDlReady =
+            EnableSubDl &&
+            !string.IsNullOrWhiteSpace(SubDlApiKey);
+
+        bool localReady =
+            EnableLocalProvider &&
+            SelectedMediaItem != null &&
+            File.Exists(SelectedMediaItem.VideoPath);
+
+        if (!openSubtitlesReady &&
+            !subDlReady &&
+            !localReady)
+        {
+            WorkspaceStatus =
+                "Online subtitle search requires an API key. " +
+                "Open Advanced search & provider credentials.";
+
+            setStatus(WorkspaceStatus);
+            log(WorkspaceStatus);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(SearchTitle) &&
+            string.IsNullOrWhiteSpace(SearchImdbId) &&
+            string.IsNullOrWhiteSpace(SearchTmdbId) &&
+            string.IsNullOrWhiteSpace(SearchReleaseName) &&
+            string.IsNullOrWhiteSpace(MovieHash) &&
+            SelectedMediaItem == null)
+        {
+            WorkspaceStatus =
+                "Enter a movie or TV series title, " +
+                "an IMDb ID, or select a video.";
+
+            setStatus(WorkspaceStatus);
+            return;
+        }
+
         IsBusy = true;
+        WorkProgress = 0;
+        WorkspaceStatus = "Searching subtitle providers...";
         try { workCts?.Cancel(); workCts?.Dispose(); } catch { }
         workCts = new CancellationTokenSource();
         var token = workCts.Token;
@@ -382,6 +431,9 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         try
         {
             SyncProviderFlags();
+            openSubtitles.IsEnabled = openSubtitlesReady;
+            subDl.IsEnabled = subDlReady;
+            localProvider.IsEnabled = EnableLocalProvider;
             var langs = new List<string> { PrimaryLanguage.Code2 };
             if (SecondaryLanguage != null && SecondaryLanguage.Code2 != PrimaryLanguage.Code2)
                 langs.Add(SecondaryLanguage.Code2);

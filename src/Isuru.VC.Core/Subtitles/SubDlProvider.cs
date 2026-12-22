@@ -35,7 +35,11 @@ public sealed class SubDlProvider : ISubtitleProvider
         if (string.IsNullOrWhiteSpace(apiKey))
             throw new InvalidOperationException("SubDL API key is not configured. Add your personal API key in Tools & Plugins or Subtitle settings.");
 
-        var qs = new List<string> { "subs_per_page=30" };
+        var qs = new List<string>
+        {
+            "api_key=" + Uri.EscapeDataString(apiKey),
+            "subs_per_page=30"
+        };
         if (!string.IsNullOrWhiteSpace(query.ImdbId)) qs.Add("imdb_id=" + Uri.EscapeDataString(query.ImdbId.Trim()));
         if (!string.IsNullOrWhiteSpace(query.TmdbId)) qs.Add("tmdb_id=" + Uri.EscapeDataString(query.TmdbId.Trim()));
         if (!string.IsNullOrWhiteSpace(query.ReleaseName)) qs.Add("file_name=" + Uri.EscapeDataString(query.ReleaseName.Trim()));
@@ -50,7 +54,7 @@ public sealed class SubDlProvider : ISubtitleProvider
             .Distinct(StringComparer.OrdinalIgnoreCase);
         qs.Add("languages=" + Uri.EscapeDataString(string.Join(',', langs)));
 
-        if (qs.Count <= 2) return [];
+        if (qs.Count <= 3) return [];
 
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}/subtitles?{string.Join('&', qs)}");
         req.Headers.Add("X-API-Key", apiKey);
@@ -105,7 +109,14 @@ public sealed class SubDlProvider : ISubtitleProvider
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}/subtitles?film_name=Matrix&languages=EN&subs_per_page=1");
+            var key = Uri.EscapeDataString(apiKey);
+
+            using var req = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"{ApiBase}/subtitles?api_key={key}" +
+                "&film_name=Matrix&type=movie" +
+                "&languages=EN&subs_per_page=1"
+            );
             req.Headers.Add("X-API-Key", apiKey);
             using var resp = await http.SendAsync(req, token);
             if (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden)
