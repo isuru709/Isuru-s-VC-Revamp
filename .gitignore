@@ -1,0 +1,39 @@
+# Build & publish outputs
+**/bin/
+**/obj/
+artifacts/
+publish/
+
+# IDE & OS caches
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+.DS_Store
+Thumbs.db
+
+# Certificates, credentials, cookies & runtime user state
+*.pfx
+*.key
+*.pem
+*.cookies
+cookies*.txt
+credentials.dat
+*secret*.json
+encoder-capabilities-cache.json
+plugin-manifest.json
+mpv-config/
+
+# Local tools & temporary/downloaded media
+tools/
+!tools/README.txt
+*.part
+*.ytdl
+*.tmp
+*.srt
+*.ass
+*.ssa
+*.vtt
+!tests/**/*.srt

@@ -14,6 +14,31 @@ public sealed record Resolution(string Label, int Width, int Height)
     public override string ToString() => Label;
 }
 
+public sealed record BurnInStyle(
+    string FontName = "Arial",
+    int FontSize = 20,
+    string PrimaryColor = "&H00FFFF00",
+    string OutlineColor = "&H00000000",
+    string BackColor = "&H80000000",
+    int Outline = 1,
+    int Shadow = 0,
+    int Alignment = 2,
+    bool OpaqueBox = false)
+{
+    public static readonly BurnInStyle Default = new();
+
+    public string ToAssForceStyle()
+    {
+        var borderStyle = OpaqueBox ? 3 : 1;
+        var safeFont = string.IsNullOrWhiteSpace(FontName) ? "Arial" : FontName.Replace("'", "").Replace(",", "").Replace(":", "");
+        var size = Math.Clamp(FontSize, 8, 72);
+        var outline = Math.Clamp(Outline, 0, 8);
+        var shadow = Math.Clamp(Shadow, 0, 8);
+        var align = Math.Clamp(Alignment, 1, 9);
+        return $"FontName={safeFont},FontSize={size},PrimaryColour={PrimaryColor},OutlineColour={OutlineColor},BackColour={BackColor},BorderStyle={borderStyle},Outline={outline},Shadow={shadow},Alignment={align}";
+    }
+}
+
 public sealed record ConversionOptions(
     string Format,
     Encoder Encoder,
@@ -22,7 +47,8 @@ public sealed record ConversionOptions(
     string? Subtitle,
     bool PreserveAspect = true,
     bool HighBitDepth = false,
-    string? VaapiDevice = null);
+    string? VaapiDevice = null,
+    BurnInStyle? SubtitleStyle = null);
 
 public static class EncodingPlan
 {
@@ -199,7 +225,12 @@ public static class EncodingPlan
 
             // Subtitle is copied and normalized to UTF-8 in the private per-job working directory.
             if (hasSubtitle)
-                filters.Add("subtitles=subtitle.srt:charenc=UTF-8:force_style='FontName=Arial,FontSize=20,PrimaryColour=&H00FFFF00,OutlineColour=&H00000000,BorderStyle=1,Outline=1,Shadow=0'");
+            {
+                var forceStyle = o.SubtitleStyle == null
+                    ? "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFF00,OutlineColour=&H00000000,BorderStyle=1,Outline=1,Shadow=0"
+                    : o.SubtitleStyle.ToAssForceStyle();
+                filters.Add($"subtitles=subtitle.srt:charenc=UTF-8:force_style='{forceStyle}'");
+            }
 
             if (o.Encoder.Family == "vaapi")
                 filters.Add($"format={VaapiUploadFormat(o.Encoder, o.HighBitDepth)},hwupload");

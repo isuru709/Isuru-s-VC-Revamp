@@ -1,0 +1,73 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Isuru.VC.Desktop.Views.PluginManagerView">
+  <StackPanel Spacing="12">
+    <Border Classes="card">
+      <StackPanel Spacing="10">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+          <StackPanel Spacing="2">
+            <TextBlock Classes="h2" Text="Dependencies &amp; Managed Plugins" />
+            <TextBlock Classes="muted" Text="{Binding StatusMessage}" />
+          </StackPanel>
+          <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
+            <Button Classes="primary" Content="Check versions" Command="{Binding RefreshDependenciesCommand}" IsEnabled="{Binding IsIdle}" />
+            <Button Content="Check mpv update" Command="{Binding CheckMpvUpdateCommand}" IsEnabled="{Binding IsIdle}" />
+            <Button Content="Open mpv config" Command="{Binding OpenConfigFolderCommand}" />
+            <Button Content="Restore defaults" Command="{Binding RestoreDefaultMpvConfigCommand}" />
+          </WrapPanel>
+        </Grid>
+
+        <!-- Installed tools table -->
+        <ListBox ItemsSource="{Binding Dependencies}"
+                 MaxHeight="220"
+                 Background="{DynamicResource SurfaceSubtleBrush}"
+                 BorderBrush="{DynamicResource CardBorderBrush}"
+                 BorderThickness="1"
+                 CornerRadius="8">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <Grid ColumnDefinitions="1.1*,1.5*,1*,1.6*" ColumnSpacing="10" Margin="2,4">
+                <StackPanel Grid.Column="0">
+                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding InstallSource}" Classes="muted" FontSize="11.5" />
+                </StackPanel>
+                <TextBlock Grid.Column="1" Text="{Binding Version}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Location}" />
+                <TextBlock Grid.Column="2" Text="{Binding StatusText}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="3" Text="{Binding UpdateGuidance}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+
+        <!-- Managed mpv Plugins -->
+        <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+          <Border Grid.Column="0" Classes="subtle" Padding="12">
+            <StackPanel Spacing="8">
+              <TextBlock Text="uosc — Modern mpv Interface" FontWeight="SemiBold" FontSize="14" />
+              <TextBlock Text="{Binding UoscStatus}" Classes="muted" />
+              <TextBlock Classes="muted" FontSize="11.5" Text="Adds modern timeline, searchable track menus, playback speed controls, and OpenSubtitles download menu (Alt+S). Automatically falls back to built-in OSC if disabled." />
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                <Button Classes="primary" Content="Install / Update uosc" Command="{Binding InstallOrUpdateUoscCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Enable / Disable" Command="{Binding ToggleUoscEnabledCommand}" IsEnabled="{Binding IsUoscInstalled}" />
+                <Button Classes="danger" Content="Uninstall" Command="{Binding UninstallUoscCommand}" IsEnabled="{Binding IsUoscInstalled}" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Grid.Column="1" Classes="subtle" Padding="12">
+            <StackPanel Spacing="8">
+              <TextBlock Text="thumbfast — Timeline Thumbnails (Optional)" FontWeight="SemiBold" FontSize="14" />
+              <TextBlock Text="{Binding ThumbfastStatus}" Classes="muted" />
+              <TextBlock Classes="muted" FontSize="11.5" Text="Lightweight on-demand seekbar preview thumbnails integrated seamlessly with uosc. Can be disabled anytime for lowest resource usage." />
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                <Button Classes="primary" Content="Install / Update thumbfast" Command="{Binding InstallOrUpdateThumbfastCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Enable / Disable" Command="{Binding ToggleThumbfastEnabledCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
+                <Button Classes="danger" Content="Uninstall" Command="{Binding UninstallThumbfastCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</UserControl>

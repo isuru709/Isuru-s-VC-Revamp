@@ -3,7 +3,7 @@
 set -euo pipefail
 command -v apt-get >/dev/null || { echo 'This setup script targets Ubuntu/Debian. Install equivalents on other distributions.'; exit 1; }
 sudo apt-get update
-sudo apt-get install -y ffmpeg mpv curl ca-certificates unzip pipx python3 libx11-6 libice6 libsm6 libfontconfig1 libgl1 libnotify-bin
+sudo apt-get install -y ffmpeg mpv curl ca-certificates unzip pipx python3 libx11-6 libice6 libsm6 libfontconfig1 libgl1 libnotify-bin pciutils vainfo
 if ! dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
   if apt-cache show dotnet-sdk-10.0 >/dev/null 2>&1; then
     sudo apt-get install -y dotnet-sdk-10.0

@@ -192,7 +192,16 @@ public static class Tools
         }
     }
 
-    public static string[] DownloadArgs(string url, string folder, string? cookies, bool playlist, bool audio, string quality, int fragments)
+    public static string[] DownloadArgs(
+        string url,
+        string folder,
+        string? cookies,
+        bool playlist,
+        bool audio,
+        string quality,
+        int fragments,
+        bool downloadSubtitles = false,
+        string? subtitleLanguages = null)
     {
         if (!IsWebUrl(url)) throw new ArgumentException("Enter an HTTP or HTTPS media URL.");
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException(folder);
@@ -237,6 +246,12 @@ public static class Tools
                 _ => "bv*+ba/b"
             };
             a.AddRange(["-f", f, "--merge-output-format", "mkv"]);
+
+            if (downloadSubtitles)
+            {
+                var langs = string.IsNullOrWhiteSpace(subtitleLanguages) ? "en" : subtitleLanguages.Trim();
+                a.AddRange(["--write-subs", "--sub-langs", langs, "--convert-subs", "srt"]);
+            }
         }
 
         a.AddRange(["--", url]);

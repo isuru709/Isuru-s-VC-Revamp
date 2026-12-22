@@ -1,11 +1,14 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Isuru.VC.Core;
+using Isuru.VC.Core.Capabilities;
+using Isuru.VC.Core.Dependencies;
+using Isuru.VC.Core.Player;
+using Isuru.VC.Desktop.ViewModels;
 
 namespace Isuru.VC.Desktop;
 
@@ -22,13 +25,23 @@ public partial class QueueItem : ObservableObject
     public override string ToString() => FilePath;
 }
 
-public sealed record ToolCheckItem(string Name, bool Found, string Detail);
-
-public partial class MainViewModel : ObservableObject
+public partial class MainViewModel : ObservableObject, IDisposable
 {
+    private readonly SecretStore secrets = new();
+    private readonly MpvConfigurationService mpvConfig = new();
+    private readonly MpvPluginManager mpvPluginManager;
+    private readonly MpvController mpvController = new();
+    private readonly EncoderCapabilityService capabilityService = new();
+    private readonly DependencyUpdateService dependencyService;
+
+    public HardwareDiagnosticsViewModel Hardware { get; }
+    public PlayerViewModel Player { get; }
+    public SubtitleWorkspaceViewModel Subtitles { get; }
+    public PluginManagerViewModel Plugins { get; }
+
     public ObservableCollection<QueueItem> Files { get; } = [];
-    public ObservableCollection<Encoder> Encoders { get; } = new(EncodingPlan.Encoders);
-    public ObservableCollection<ToolCheckItem> ToolChecks { get; } = [];
+    // Starts EMPTY until real hardware/software probe completes — never displays unverified GPU encoders.
+    public ObservableCollection<Encoder> Encoders { get; } = [];
 
     public string[] Formats => EncodingPlan.Formats;
     public Resolution[] Resolutions => EncodingPlan.Resolutions;
@@ -36,6 +49,8 @@ public partial class MainViewModel : ObservableObject
     public string[] DownloadTypes => ["Video + audio", "MP3 audio"];
     public string[] Qualities => ["Best available", "1080p", "720p", "480p"];
     public string PlatformBadge => OperatingSystem.IsWindows() ? "LOCAL • WINDOWS" : OperatingSystem.IsLinux() ? "LOCAL • LINUX" : "LOCAL • DESKTOP";
+
+    [ObservableProperty] private int selectedTabIndex;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSelectedFile), nameof(CanMoveUp), nameof(CanMoveDown))]
@@ -47,7 +62,7 @@ public partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CompatibilityWarning), nameof(HasCompatibilityWarning), nameof(CanStartConversion), nameof(CanToggle10Bit), nameof(TenBitHint))]
-    private Encoder encoder = EncodingPlan.Encoders[1];
+    private Encoder? encoder;
 
     [ObservableProperty] private Resolution resolution = EncodingPlan.Resolutions[0];
 
@@ -60,6 +75,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string subtitle = "";
     [ObservableProperty] private string outputFolder = "";
     [ObservableProperty] private string customName = "";
+    [ObservableProperty] private string encoderDetectionNotice = "Detecting graphics hardware and verifying encoders…";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ConversionIdle), nameof(HasWork), nameof(CanStartConversion), nameof(CanUseCustomName), nameof(CanMoveUp), nameof(CanMoveDown), nameof(HasSelectedFile), nameof(HasFiles), nameof(CanClearQueue))]
@@ -72,6 +88,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string conversionStatus = "Ready to convert.";
     [ObservableProperty] private string pauseLabel = "Pause";
 
+    // Download tab properties
     [ObservableProperty] private string url = "";
 
     [ObservableProperty]
@@ -80,8 +97,14 @@ public partial class MainViewModel : ObservableObject
 
     [ObservableProperty] private string quality = "Best available";
     [ObservableProperty] private bool playlist;
+    [ObservableProperty] private bool downloadSubtitles;
+    [ObservableProperty] private string downloadSubtitleLanguages = "en,si";
     [ObservableProperty] private string downloadFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     [ObservableProperty] private decimal? fragments = 16;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasCompletedDownload))]
+    private string lastCompletedDownloadPath = "";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CookiesActive), nameof(CookiesBadgeText))]
@@ -105,11 +128,6 @@ public partial class MainViewModel : ObservableObject
 
     [ObservableProperty] private string downloadStatus = "Ready to download.";
 
-    [ObservableProperty] private string playerInput = "";
-    [ObservableProperty] private bool fullscreen = true;
-    [ObservableProperty] private string playerStatus = "Ready to play.";
-
-    [ObservableProperty] private string toolsStatus = "Checking dependencies…";
     [ObservableProperty] private string status = "Ready";
     [ObservableProperty] private string log = "";
     [ObservableProperty] private bool desktopNotifications = true;
@@ -125,21 +143,45 @@ public partial class MainViewModel : ObservableObject
     public string QueueSummary => Files.Count == 0 ? "No files queued" : Files.Count == 1 ? "1 file queued" : $"{Files.Count} files queued";
     public bool CanMoveUp => ConversionIdle && SelectedFile != null && Files.IndexOf(SelectedFile) > 0;
     public bool CanMoveDown => ConversionIdle && SelectedFile != null && Files.IndexOf(SelectedFile) is var idx && idx >= 0 && idx < Files.Count - 1;
-    public string? CompatibilityWarning => EncodingPlan.CompatibilityHint(Format, Encoder);
+    public string? CompatibilityWarning => Format == "mp3"
+        ? null
+        : Encoder == null
+            ? (Hardware.IsScanning ? null : "No verified encoder available for this format/bit-depth. Check Tools & Plugins.")
+            : EncodingPlan.CompatibilityHint(Format, Encoder);
     public bool HasCompatibilityWarning => CompatibilityWarning != null;
-    public bool CanStartConversion => ConversionIdle && !HasCompatibilityWarning;
-    public bool CanToggle10Bit => IsVideo && Encoder != null && EncodingPlan.Supports10Bit(Encoder) && Encoder.Id != "libvvenc";
-    public string TenBitHint => Encoder?.Id == "libvvenc"
-        ? "VVC (libvvenc) always encodes in 10-bit."
-        : CanToggle10Bit
-            ? "Try 10-bit encoding (requires encoder/driver support)"
-            : "10-bit encoding is not used for this encoder (8-bit default)";
+    public bool CanStartConversion => ConversionIdle && !HasCompatibilityWarning && (Format == "mp3" || Encoder != null);
+
+    public bool CanToggle10Bit
+    {
+        get
+        {
+            if (!IsVideo || Encoder == null || Encoder.Id == "libvvenc") return false;
+            var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == Encoder.Id);
+            return cap != null && cap.Supports10Bit;
+        }
+    }
+
+    public string TenBitHint
+    {
+        get
+        {
+            if (Encoder?.Id == "libvvenc") return "VVC (libvvenc) always encodes in 10-bit.";
+            if (Encoder == null) return "Waiting for encoder verification…";
+            var cap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == Encoder.Id);
+            if (cap == null) return "10-bit capability not verified yet.";
+            return cap.Supports10Bit
+                ? "Enable 10-bit encoding (verified supported on this encoder)"
+                : "10-bit encoding is not supported by this verified encoder (8-bit only)";
+        }
+    }
+
     public string ModeSummary => Mode switch
     {
         Isuru.VC.Core.Mode.Compress => $"Compress • smaller files • audio {EncodingPlan.AudioBitrate(Mode)}",
         Isuru.VC.Core.Mode.Quality => $"Quality • higher detail • audio {EncodingPlan.AudioBitrate(Mode)}",
         _ => $"Fast • quicker processing • audio {EncodingPlan.AudioBitrate(Mode)}"
     };
+
     public string ConversionPercentText => $"{ConversionProgress:0}%";
     public string DownloadPercentText => $"{DownloadProgress:0}%";
     public bool VideoDownload => DownloadType != "MP3 audio";
@@ -147,7 +189,8 @@ public partial class MainViewModel : ObservableObject
     public bool DownloadEditable => DownloadIdle && !DownloadPaused;
     public bool CanStopDownload => IsDownloading || DownloadPaused;
     public string DownloadLabel => DownloadPaused ? "Resume download" : "Start download";
-    public bool HasWork => IsDownloading || IsConverting || IsUpdating;
+    public bool HasCompletedDownload => !string.IsNullOrWhiteSpace(LastCompletedDownloadPath) && File.Exists(LastCompletedDownloadPath);
+    public bool HasWork => IsDownloading || IsConverting || IsUpdating || Subtitles.IsBusy;
     public bool CookiesActive => !string.IsNullOrWhiteSpace(Cookies);
     public string CookiesBadgeText => CookiesActive
         ? $"Using local cookies file: {Path.GetFileName(Cookies)} (never persisted)"
@@ -155,17 +198,58 @@ public partial class MainViewModel : ObservableObject
 
     private CancellationTokenSource? conversionCts, downloadCts;
     private RunningJob? converter;
-    private Process? player;
     private bool pauseRequested;
     private string? pausedExe;
     private string[]? pausedArgs;
-    private readonly Dictionary<string, string> verifiedVaapiDevices = new(StringComparer.Ordinal);
     private readonly Queue<string> activity = new();
     private bool loadingSettings;
     private string currentTheme = "Dark";
+    private string savedPreferredEncoderId = "libx264";
+    private IReadOnlyList<EncoderCapability> verifiedCapabilities = [];
+    private HardwareProbeReport? pendingReportWhileConverting;
 
     public MainViewModel()
     {
+        mpvPluginManager = new MpvPluginManager(mpvConfig);
+        dependencyService = new DependencyUpdateService(mpvConfig, mpvPluginManager);
+
+        Hardware = new HardwareDiagnosticsViewModel(capabilityService, AddLog, s => Status = s);
+        Player = new PlayerViewModel(mpvController, mpvConfig, () => Cookies.Trim(), AddLog, s => Status = s, SaveSettings);
+        Subtitles = new SubtitleWorkspaceViewModel(secrets, () => Player, () => LastCompletedDownloadPath, () => Options(), AddLog, s => Status = s, SaveSettings);
+        Plugins = new PluginManagerViewModel(dependencyService, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+
+        Hardware.ReportUpdated += OnHardwareReportUpdated;
+
+        // Cross-tab workflow bindings (Stage 9)
+        Player.RequestSearchSubtitlesForVideo += video =>
+        {
+            SelectedTabIndex = 3; // 04 Subtitles & Merge
+            if (File.Exists(video))
+            {
+                Subtitles.AddVideos([video]);
+                _ = Subtitles.SearchSubtitles();
+            }
+            else
+            {
+                Subtitles.SearchTitle = Path.GetFileNameWithoutExtension(video);
+            }
+        };
+        Player.RequestOpenSubtitlesWorkspace += () => SelectedTabIndex = 3;
+        Player.RequestOpenPluginsTab += () => SelectedTabIndex = 4;
+
+        Subtitles.RequestOpenInConverter += (video, sub) =>
+        {
+            if (File.Exists(video)) AddFiles([video]);
+            if (File.Exists(sub)) Subtitle = sub;
+            SelectedTabIndex = 0; // 01 Convert
+            Status = "Loaded video & subtitle into Converter.";
+        };
+        Subtitles.RequestOpenInPlayer += video =>
+        {
+            if (!string.IsNullOrWhiteSpace(video)) Player.PlayerInput = video;
+            SelectedTabIndex = 2; // 03 Player
+        };
+
         Files.CollectionChanged += (_, _) =>
         {
             OnPropertyChanged(nameof(HasFiles));
@@ -176,6 +260,7 @@ public partial class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(CanMoveUp));
             OnPropertyChanged(nameof(CanMoveDown));
         };
+
         LoadSettings();
     }
 
@@ -197,11 +282,8 @@ public partial class MainViewModel : ObservableObject
             currentTheme = s.Theme;
             ThemeToggleLabel = currentTheme == "Dark" ? "☀ Light" : "☾ Dark";
             if (EncodingPlan.Formats.Contains(s.Format)) Format = s.Format;
-            if (EncodingPlan.AllEncoders.FirstOrDefault(e => e.Id == s.EncoderId) is { } enc)
-            {
-                if (!Encoders.Contains(enc) && enc.Family != "vaapi") Encoders.Add(enc);
-                if (Encoders.Contains(enc)) Encoder = enc;
-            }
+            // Remember preferred encoder ID, but NEVER force unverified encoders into the dropdown before probing.
+            savedPreferredEncoderId = s.EncoderId;
             if (EncodingPlan.Resolutions.FirstOrDefault(r => r.Label == s.ResolutionLabel) is { } res) Resolution = res;
             Mode = s.Mode;
             PreserveAspect = s.PreserveAspect;
@@ -210,10 +292,14 @@ public partial class MainViewModel : ObservableObject
             if (DownloadTypes.Contains(s.DownloadType)) DownloadType = s.DownloadType;
             if (Qualities.Contains(s.Quality)) Quality = s.Quality;
             Playlist = s.Playlist;
+            DownloadSubtitles = s.DownloadSubtitles;
+            DownloadSubtitleLanguages = string.IsNullOrWhiteSpace(s.DownloadSubtitleLanguages) ? "en,si" : s.DownloadSubtitleLanguages;
             if (!string.IsNullOrWhiteSpace(s.DownloadFolder)) DownloadFolder = s.DownloadFolder;
             Fragments = Math.Clamp(s.Fragments, 1, 16);
-            Fullscreen = s.Fullscreen;
             DesktopNotifications = s.DesktopNotifications;
+
+            Player.ApplySettings(s);
+            Subtitles.ApplySettings(s);
         }
         finally
         {
@@ -224,11 +310,11 @@ public partial class MainViewModel : ObservableObject
     public void SaveSettings()
     {
         if (loadingSettings) return;
-        AppSettings.Save(new AppSettings
+        var s = new AppSettings
         {
             Theme = currentTheme,
             Format = Format,
-            EncoderId = Encoder?.Id ?? "libx264",
+            EncoderId = Encoder?.Id ?? savedPreferredEncoderId,
             ResolutionLabel = Resolution?.Label ?? EncodingPlan.Resolutions[0].Label,
             Mode = Mode,
             PreserveAspect = PreserveAspect,
@@ -237,27 +323,133 @@ public partial class MainViewModel : ObservableObject
             DownloadType = DownloadType,
             Quality = Quality,
             Playlist = Playlist,
+            DownloadSubtitles = DownloadSubtitles,
+            DownloadSubtitleLanguages = DownloadSubtitleLanguages,
             DownloadFolder = DownloadFolder,
             Fragments = Math.Clamp((int)(Fragments ?? 16), 1, 16),
-            Fullscreen = Fullscreen,
             DesktopNotifications = DesktopNotifications
-        });
+        };
+        Player.CopyToSettings(s);
+        Subtitles.CopyToSettings(s);
+        AppSettings.Save(s);
     }
 
-    partial void OnFormatChanged(string value) => SaveSettings();
-    partial void OnEncoderChanged(Encoder value) => SaveSettings();
+    partial void OnFormatChanged(string value)
+    {
+        if (!IsConverting && verifiedCapabilities.Count > 0)
+            RebuildVerifiedEncoderDropdown(notifyIfFallback: false);
+        SaveSettings();
+    }
+
+    partial void OnEncoderChanged(Encoder? value)
+    {
+        if (value != null)
+        {
+            savedPreferredEncoderId = value.Id;
+            if (HighBitDepth && !CanToggle10Bit && value.Id != "libvvenc")
+                HighBitDepth = false;
+        }
+        SaveSettings();
+    }
+
+    partial void OnHighBitDepthChanged(bool value)
+    {
+        if (!IsConverting && verifiedCapabilities.Count > 0)
+            RebuildVerifiedEncoderDropdown(notifyIfFallback: false);
+        SaveSettings();
+    }
+
     partial void OnResolutionChanged(Resolution value) => SaveSettings();
     partial void OnModeChanged(Mode value) => SaveSettings();
     partial void OnPreserveAspectChanged(bool value) => SaveSettings();
-    partial void OnHighBitDepthChanged(bool value) => SaveSettings();
     partial void OnOutputFolderChanged(string value) => SaveSettings();
     partial void OnDownloadTypeChanged(string value) => SaveSettings();
     partial void OnQualityChanged(string value) => SaveSettings();
     partial void OnPlaylistChanged(bool value) => SaveSettings();
+    partial void OnDownloadSubtitlesChanged(bool value) => SaveSettings();
+    partial void OnDownloadSubtitleLanguagesChanged(string value) => SaveSettings();
     partial void OnDownloadFolderChanged(string value) => SaveSettings();
     partial void OnFragmentsChanged(decimal? value) => SaveSettings();
-    partial void OnFullscreenChanged(bool value) => SaveSettings();
     partial void OnDesktopNotificationsChanged(bool value) => SaveSettings();
+
+    private void OnHardwareReportUpdated(HardwareProbeReport report)
+    {
+        if (IsConverting)
+        {
+            // Never change the encoder list mid-conversion; apply once finished.
+            pendingReportWhileConverting = report;
+            return;
+        }
+        ApplyHardwareReport(report);
+    }
+
+    private void ApplyHardwareReport(HardwareProbeReport report)
+    {
+        verifiedCapabilities = report.Capabilities;
+        RebuildVerifiedEncoderDropdown(notifyIfFallback: true);
+    }
+
+    private void RebuildVerifiedEncoderDropdown(bool notifyIfFallback)
+    {
+        var previousId = Encoder?.Id ?? savedPreferredEncoderId;
+        var usable = EncoderCapabilityService.FilterUsableEncoders(verifiedCapabilities, Format, require10Bit: HighBitDepth);
+
+        // If 10-bit filter eliminated everything, keep compatible 8-bit verified encoders and uncheck 10-bit.
+        if (usable.Count == 0 && HighBitDepth)
+        {
+            HighBitDepth = false;
+            usable = EncoderCapabilityService.FilterUsableEncoders(verifiedCapabilities, Format, require10Bit: false);
+        }
+
+        Encoders.Clear();
+        foreach (var e in usable) Encoders.Add(e);
+
+        if (usable.Count == 0)
+        {
+            Encoder = null;
+            EncoderDetectionNotice = verifiedCapabilities.Count == 0
+                ? "FFmpeg not found or hardware probe failed. No encoders available."
+                : $"No verified encoders support {Format.ToUpperInvariant()} on this machine.";
+            OnPropertyChanged(nameof(CanStartConversion));
+            OnPropertyChanged(nameof(CompatibilityWarning));
+            OnPropertyChanged(nameof(HasCompatibilityWarning));
+            return;
+        }
+
+        var exact = usable.FirstOrDefault(e => e.Id == previousId);
+        if (exact != null)
+        {
+            Encoder = exact;
+            var hwCount = usable.Count(e => e.Family != "cpu");
+            EncoderDetectionNotice = $"Showing {usable.Count} verified encoder(s) ({hwCount} hardware) compatible with {Format.ToUpperInvariant()}.";
+        }
+        else
+        {
+            var fallback = usable.FirstOrDefault(e => e.Id == "libx264")
+                ?? usable.FirstOrDefault(e => e.Family == "cpu")
+                ?? usable[0];
+            Encoder = fallback;
+
+            if (notifyIfFallback && !string.IsNullOrWhiteSpace(previousId) && previousId != fallback.Id)
+            {
+                var failedCap = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == previousId);
+                var why = failedCap != null ? failedCap.StatusDisplay : "unavailable";
+                EncoderDetectionNotice = $"Saved encoder '{previousId}' is {why}. Switched to verified '{fallback.Label}'.";
+                Status = EncoderDetectionNotice;
+                AddLog(EncoderDetectionNotice);
+            }
+            else
+            {
+                EncoderDetectionNotice = $"Showing {usable.Count} verified encoder(s) compatible with {Format.ToUpperInvariant()}.";
+            }
+        }
+
+        OnPropertyChanged(nameof(CanToggle10Bit));
+        OnPropertyChanged(nameof(TenBitHint));
+        OnPropertyChanged(nameof(CanStartConversion));
+        OnPropertyChanged(nameof(CompatibilityWarning));
+        OnPropertyChanged(nameof(HasCompatibilityWarning));
+    }
 
     private void AddLog(string line)
     {
@@ -325,10 +517,7 @@ public partial class MainViewModel : ObservableObject
         if (SelectedFile == null) return;
         var idx = Files.IndexOf(SelectedFile);
         Files.Remove(SelectedFile);
-        if (Files.Count > 0)
-            SelectedFile = Files[Math.Min(idx, Files.Count - 1)];
-        else
-            SelectedFile = null;
+        SelectedFile = Files.Count > 0 ? Files[Math.Min(idx, Files.Count - 1)] : null;
         Status = QueueSummary;
     }
 
@@ -350,20 +539,68 @@ public partial class MainViewModel : ObservableObject
         Log = "";
     }
 
+    // Cross-tab actions from Converter (Stage 9)
+    [RelayCommand]
+    private void FindSubtitleForConverterFile()
+    {
+        var target = SelectedFile?.FilePath ?? Files.FirstOrDefault()?.FilePath;
+        SelectedTabIndex = 3; // 04 Subtitles & Merge
+        if (!string.IsNullOrWhiteSpace(target) && File.Exists(target))
+        {
+            Subtitles.AddVideos([target]);
+            _ = Subtitles.SearchSubtitles();
+        }
+    }
+
+    [RelayCommand]
+    private void UseDownloadedSubtitleInConverter()
+    {
+        var sub = !string.IsNullOrWhiteSpace(Subtitles.LastDownloadedSubtitlePath)
+            ? Subtitles.LastDownloadedSubtitlePath
+            : Subtitles.MergeSubtitlePath;
+        if (string.IsNullOrWhiteSpace(sub) || !File.Exists(sub))
+        {
+            Status = "No downloaded subtitle found yet. Search or download one in Subtitles & Merge first.";
+            return;
+        }
+        Subtitle = sub;
+        Status = $"Attached subtitle: {Path.GetFileName(sub)}";
+    }
+
+    [RelayCommand]
+    private void OpenSubtitlesWorkspaceFromConverter()
+    {
+        var target = SelectedFile?.FilePath ?? Files.FirstOrDefault()?.FilePath;
+        if (!string.IsNullOrWhiteSpace(target) && File.Exists(target))
+            Subtitles.AddVideos([target]);
+        SelectedTabIndex = 3;
+    }
+
+    // Cross-tab actions from Downloader (Stage 9)
+    [RelayCommand]
+    private async Task OpenDownloadedInPlayer()
+    {
+        if (!HasCompletedDownload) return;
+        Player.PlayerInput = LastCompletedDownloadPath;
+        SelectedTabIndex = 2;
+        await Player.Play();
+    }
+
+    [RelayCommand]
+    private void OpenDownloadedInSubtitles()
+    {
+        if (!HasCompletedDownload) return;
+        Subtitles.AddVideos([LastCompletedDownloadPath]);
+        SelectedTabIndex = 3;
+    }
+
     [RelayCommand]
     private void FixCompatibility()
     {
-        if (Encoder == null || Format == "mp3") return;
-        if (EncodingPlan.Compatible("mp4", Encoder))
-        {
-            Format = "mp4";
-            Status = "Switched output format to MP4 for compatibility.";
-        }
-        else if (Encoders.FirstOrDefault(e => EncodingPlan.Compatible(Format, e)) is { } match)
-        {
-            Encoder = match;
-            Status = $"Switched encoder to {match.Label} for {Format.ToUpperInvariant()} compatibility.";
-        }
+        if (Format == "mp3") return;
+        Format = "mp4";
+        RebuildVerifiedEncoderDropdown(notifyIfFallback: false);
+        Status = "Switched output format to MP4 for verified encoder compatibility.";
     }
 
     [RelayCommand]
@@ -406,73 +643,17 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     public async Task RefreshTools()
     {
-        var names = new[] { "ffmpeg", "ffprobe", "yt-dlp", "mpv", "deno" };
-        ToolChecks.Clear();
-        foreach (var n in names)
-        {
-            var path = Tools.Find(n);
-            ToolChecks.Add(new ToolCheckItem(n, path != null, path ?? "Not found on PATH or tools/"));
-        }
-
-        ToolsStatus = string.Join("  •  ", ToolChecks.Select(t => $"{t.Name}: {(t.Found ? "found" : "missing")}"));
-        if (Tools.Find("ffmpeg") == null) return;
-
-        try
-        {
-            using var c = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            var available = await Tools.ListedEncoders(c.Token);
-            var selectedId = Encoder?.Id ?? AppSettings.Load().EncoderId;
-
-            List<Encoder> filtered = EncodingPlan.Encoders.Where(x => available.Contains(x.Id)).ToList();
-
-            // On Linux, probe VAAPI encoders against real /dev/dri/renderD* nodes and only list verified ones.
-            verifiedVaapiDevices.Clear();
-            int vaapiCount = 0;
-            if (OperatingSystem.IsLinux())
-            {
-                foreach (var va in EncodingPlan.VaapiEncoders.Where(x => available.Contains(x.Id)))
-                {
-                    var dev = await Tools.FindWorkingVaapiDevice(va, Isuru.VC.Core.Mode.Compress, false, c.Token);
-                    if (dev != null)
-                    {
-                        verifiedVaapiDevices[va.Id] = dev;
-                        filtered.Add(va);
-                        vaapiCount++;
-                    }
-                }
-            }
-
-            if (filtered.Count == 0)
-            {
-                ToolsStatus += "\nNo supported video encoders listed by FFmpeg.";
-                return;
-            }
-
-            if (!IsConverting)
-            {
-                Encoders.Clear();
-                foreach (var e in filtered) Encoders.Add(e);
-                Encoder = filtered.FirstOrDefault(e => e.Id == selectedId)
-                    ?? filtered.FirstOrDefault(e => e.Id == "libx264")
-                    ?? filtered[0];
-            }
-
-            var vaNote = OperatingSystem.IsLinux()
-                ? (vaapiCount > 0 ? $" (+ {vaapiCount} verified Linux VAAPI GPU encoder(s))" : " (no working Linux VAAPI hardware detected)")
-                : "";
-            ToolsStatus += $"\n{filtered.Count - vaapiCount} FFmpeg encoders listed{vaNote}. Hardware encoders are probed before conversion.";
-        }
-        catch (Exception e)
-        {
-            Error("Encoder detection: " + e.Message);
-        }
+        await Task.WhenAll(
+            Hardware.ScanAsync(forceRefresh: false),
+            Plugins.RefreshDependencies(),
+            Subtitles.RefreshProviderStatusesAsync());
     }
 
     private ConversionOptions Options(string? vaapiDev = null)
     {
-        var enc = Encoder ?? EncodingPlan.Encoders[1];
+        var enc = Encoder ?? Encoders.FirstOrDefault() ?? EncodingPlan.Encoders[1];
         if (vaapiDev == null && enc.Family == "vaapi")
-            verifiedVaapiDevices.TryGetValue(enc.Id, out vaapiDev);
+            vaapiDev = verifiedCapabilities.FirstOrDefault(c => c.EncoderId == enc.Id && c.IsUsable)?.DeviceIdentifier;
 
         return new ConversionOptions(
             Format,
@@ -483,26 +664,6 @@ public partial class MainViewModel : ObservableObject
             PreserveAspect,
             HighBitDepth,
             vaapiDev);
-    }
-
-    [RelayCommand]
-    private async Task TestEncoder()
-    {
-        try
-        {
-            Status = "Probing selected encoder…";
-            using var c = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-            var dev = await Tools.Probe(Options(), c.Token);
-            if (dev != null && Encoder != null) verifiedVaapiDevices[Encoder.Id] = dev;
-            Status = dev != null
-                ? $"Selected encoder smoke test passed ({Encoder?.Id} on {dev})."
-                : $"Selected encoder smoke test passed ({Encoder?.Id}).";
-            AddLog(Status);
-        }
-        catch (Exception e)
-        {
-            Error(e.Message);
-        }
     }
 
     [RelayCommand]
@@ -526,6 +687,9 @@ public partial class MainViewModel : ObservableObject
 
             var exe = Tools.Require("ffmpeg");
             Tools.Require("ffprobe");
+            if (Format != "mp3" && Encoder == null)
+                throw new InvalidOperationException("No verified encoder is selected. Run hardware detection in Tools & Plugins.");
+
             var o = Options();
             if (!EncodingPlan.Compatible(o.Format, o.Encoder))
                 throw new InvalidOperationException(EncodingPlan.CompatibilityHint(o.Format, o.Encoder) ?? "Choose a compatible format and encoder.");
@@ -543,13 +707,10 @@ public partial class MainViewModel : ObservableObject
                 item.Detail = "";
             }
 
-            ConversionStatus = "Probing selected encoder…";
+            // Keep pre-conversion probe as an additional verification of the exact selected settings.
+            ConversionStatus = "Verifying selected encoder settings…";
             var verifiedDev = await Tools.Probe(o, token);
-            if (verifiedDev != null)
-            {
-                o = o with { VaapiDevice = verifiedDev };
-                verifiedVaapiDevices[o.Encoder.Id] = verifiedDev;
-            }
+            if (verifiedDev != null) o = o with { VaapiDevice = verifiedDev };
 
             foreach (var item in items)
             {
@@ -594,7 +755,6 @@ public partial class MainViewModel : ObservableObject
                     if (!File.Exists(temp) || new FileInfo(temp).Length == 0)
                         throw new IOException("Encoder produced an empty or missing output file.");
 
-                    // Re-verify target path right before moving to avoid race with concurrently created files.
                     if (File.Exists(dest))
                         dest = EncodingPlan.SafeOutput(input, folder, o.Format, custom);
 
@@ -649,6 +809,12 @@ public partial class MainViewModel : ObservableObject
             conversionCts = null;
             IsConverting = false;
             PauseLabel = "Pause";
+            if (pendingReportWhileConverting != null)
+            {
+                var rep = pendingReportWhileConverting;
+                pendingReportWhileConverting = null;
+                ApplyHardwareReport(rep);
+            }
         }
     }
 
@@ -681,10 +847,16 @@ public partial class MainViewModel : ObservableObject
         pauseRequested = false;
         using var cts = new CancellationTokenSource();
         downloadCts = cts;
+        var beforeSnapshot = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
             string exe;
             string[] args;
+            var targetDir = Path.GetFullPath(DownloadFolder);
+            Directory.CreateDirectory(targetDir);
+            foreach (var f in Directory.EnumerateFiles(targetDir)) beforeSnapshot.Add(f);
+
             if (DownloadPaused && pausedExe != null && pausedArgs != null)
             {
                 exe = pausedExe;
@@ -692,10 +864,10 @@ public partial class MainViewModel : ObservableObject
             }
             else
             {
-                var targetDir = Path.GetFullPath(DownloadFolder);
-                Directory.CreateDirectory(targetDir);
                 exe = Tools.Require("yt-dlp");
-                args = Tools.DownloadArgs(Url.Trim(), targetDir, Cookies.Trim(), Playlist, !VideoDownload, Quality, (int)(Fragments ?? 16));
+                args = Tools.DownloadArgs(
+                    Url.Trim(), targetDir, Cookies.Trim(), Playlist, !VideoDownload, Quality,
+                    (int)(Fragments ?? 16), DownloadSubtitles, DownloadSubtitleLanguages);
                 DownloadProgress = 0;
             }
 
@@ -736,8 +908,15 @@ public partial class MainViewModel : ObservableObject
                 }
             }), cts.Token);
 
+            // Detect newly created media file so user can immediately open in Player or Subtitles & Merge
+            var newest = Directory.EnumerateFiles(targetDir)
+                .Where(f => !beforeSnapshot.Contains(f) && !f.EndsWith(".part", StringComparison.OrdinalIgnoreCase) && !f.EndsWith(".srt", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(newest)) LastCompletedDownloadPath = newest;
+
             DownloadProgress = 100;
-            DownloadStatus = $"Download completed in {Path.GetFullPath(DownloadFolder)}.";
+            DownloadStatus = $"Download completed in {targetDir}.";
             pausedArgs = null;
             pausedExe = null;
             if (DesktopNotifications) Tools.TryNotify("Download complete", DownloadStatus);
@@ -796,7 +975,7 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void PlayUrl()
+    private async Task PlayUrl()
     {
         var u = Url.Trim();
         if (string.IsNullOrWhiteSpace(u))
@@ -804,60 +983,9 @@ public partial class MainViewModel : ObservableObject
             Error("Enter a URL first to play online.");
             return;
         }
-        PlayerInput = u;
-        Play();
-    }
-
-    [RelayCommand]
-    private void Play()
-    {
-        try
-        {
-            var exe = Tools.Require("mpv");
-            var args = Tools.BuildMpvArgs(PlayerInput, Fullscreen, Cookies, Tools.Find("yt-dlp"));
-            StopPlayer();
-            var info = Tools.StartInfo(exe, args);
-            info.RedirectStandardOutput = false;
-            info.RedirectStandardError = false;
-            var p = new Process { StartInfo = info, EnableRaisingEvents = true };
-            player = p;
-            p.Exited += (_, _) => Dispatcher.UIThread.Post(() =>
-            {
-                if (ReferenceEquals(player, p))
-                {
-                    PlayerStatus = $"Player closed (exit {p.ExitCode}).";
-                    player = null;
-                    p.Dispose();
-                }
-            });
-            try { p.Start(); }
-            catch
-            {
-                player = null;
-                p.Dispose();
-                throw;
-            }
-            PlayerStatus = "mpv launched.";
-            Status = PlayerStatus;
-        }
-        catch (Exception e)
-        {
-            PlayerStatus = e.Message;
-            Error(e.Message);
-        }
-    }
-
-    [RelayCommand]
-    public void StopPlayer()
-    {
-        var p = player;
-        player = null;
-        if (p != null)
-        {
-            Tools.Kill(p);
-            p.Dispose();
-        }
-        PlayerStatus = "Player closed.";
+        Player.PlayerInput = u;
+        SelectedTabIndex = 2;
+        await Player.Play();
     }
 
     [RelayCommand]
@@ -901,4 +1029,7 @@ public partial class MainViewModel : ObservableObject
             IsUpdating = false;
         }
     }
+
+    public void StopPlayer() => Player.StopPlayer();
+    public void Dispose() => Player.Dispose();
 }

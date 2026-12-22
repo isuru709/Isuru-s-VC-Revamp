@@ -143,7 +143,10 @@ try
     var rawSettingsJson = File.ReadAllText(settingsPath);
     var loadedSettings = AppSettings.Load(settingsPath);
     Check(loadedSettings.Theme == "Light" && loadedSettings.Format == "mkv" && loadedSettings.EncoderId == "libx265" && loadedSettings.Mode == Mode.Quality && loadedSettings.Fragments == 8, "AppSettings round-trip save/load");
-    Check(!rawSettingsJson.Contains("cookie", StringComparison.OrdinalIgnoreCase), "AppSettings never persists cookies");
+    Check(!rawSettingsJson.Contains("cookie", StringComparison.OrdinalIgnoreCase) && !rawSettingsJson.Contains("api_key", StringComparison.OrdinalIgnoreCase), "AppSettings never persists cookies or API keys");
+
+    // Stage 2–12 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins & rollback)
+    await Isuru.VC.Checks.Stage2To12Tests.RunUnitTestsAsync(root);
 
     if (args.Contains("--media"))
     {
@@ -373,6 +376,9 @@ try
         {
             Console.WriteLine("SKIP: mpv not found for playback test");
         }
+
+        // Stage 2–12 real host media/GPU/muxing/IPC integration tests
+        await Isuru.VC.Checks.Stage2To12Tests.RunMediaIntegrationTestsAsync(root, output, t);
     }
 }
 finally

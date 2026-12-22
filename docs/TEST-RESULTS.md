@@ -9,79 +9,99 @@
 - **yt-dlp**: `2026.12.12` (`~/.local/bin/yt-dlp`)
 - **Deno**: `2.9.9` (`~/.deno/bin/deno`)
 - **mpv**: `0.37.0` (`/usr/bin/mpv`)
-- **GPUs on Host**: Intel UHD Graphics 620 (`/dev/dri/renderD128`) and AMD Radeon 540X/550X (`/dev/dri/renderD129`)
+- **GPUs on Host**: Intel UHD Graphics 620 (`/dev/dri/renderD128`, `0x8086`) and AMD Radeon 540X/550X (`/dev/dri/renderD129`, `0x1002`)
+- **Optional Tools**: `lspci` installed; `vainfo`, `nvidia-smi`, `ffsubsync` not installed
 - **Windows Host**: NOT AVAILABLE in this session (Windows runtime tests marked `NOT TESTED`)
 
-## 2. Exact Commands Executed & Exit Codes
+## 2. Real Host GPU Hardware Probe Results (`EncoderCapabilityService`)
+
+Executed on this Ubuntu 24.04 dual-GPU (Intel UHD 620 + AMD Radeon 540X) host:
+
+- **Detected Hardware Adapters**:
+  - `Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620]` (`Vendor=Intel`, `/dev/dri/renderD128`, `0x8086`)
+  - `Advanced Micro Devices, Inc. [AMD/ATI] Lexa [Radeon 540X/550X/630 / RX 640 / E9171 MCM]` (`Vendor=AMD`, `/dev/dri/renderD129`, `0x1002`)
+- **Verified Converter Encoders (8 of 19 candidates — strictly verified only)**:
+  - **6 CPU**: `libxvid`, `libx264`, `libx265` (8-bit + 10-bit), `libvpx-vp9` (8-bit + 10-bit), `libaom-av1` (8-bit + 10-bit), `libsvtav1` (8-bit + 10-bit)
+  - **2 Hardware (Linux VAAPI)**: `h264_vaapi` (verified on Intel `/dev/dri/renderD128`), `hevc_vaapi` (verified on AMD `/dev/dri/renderD129`)
+- **Correctly Excluded from Converter Dropdown (11 candidates)**:
+  - `h264_nvenc`, `hevc_nvenc`, `av1_nvenc` → `HardwareNotFound` (no NVIDIA GPU)
+  - `h264_qsv`, `hevc_qsv`, `av1_qsv` → `DriverOrRuntimeUnavailable` (MFX session `-9`)
+  - `h264_amf`, `hevc_amf`, `av1_amf`, `libvvenc` → `NotCompiledIntoFfmpeg`
+  - `av1_vaapi` → `UnsupportedCodec` (neither GPU exposes AV1 VA-API encode)
+
+## 3. Exact Commands Executed & Exit Codes
 
 | # | Command | Exit Code | Result |
 |---|---|---|---|
-| 1 | `bash scripts/check-tools.sh` | `0` | PASS (all 6 tools found) |
+| 1 | `bash scripts/check-tools.sh` | `0` | PASS (all 6 core tools found) |
 | 2 | `bash -n scripts/setup-linux.sh && bash -n scripts/check-tools.sh` | `0` | PASS |
 | 3 | `dotnet restore Isuru.VC.slnx` | `0` | PASS (Avalonia `11.3.24`, CommunityToolkit.Mvvm `8.4.2`) |
 | 4 | `dotnet list Isuru.VC.slnx package --vulnerable --include-transitive` | `0` | PASS (**0 vulnerable packages** across all 3 projects) |
 | 5 | `dotnet build Isuru.VC.slnx -c Release --no-restore` | `0` | PASS (**0 Warning(s), 0 Error(s)**) |
-| 6 | `dotnet run --project tests/Isuru.VC.Checks -c Release --no-build` | `0` | PASS (all unit & regression checks passed) |
-| 7 | `dotnet run --project tests/Isuru.VC.Checks -c Release --no-build -- --media` | `0` | PASS (all unit + real FFmpeg, VAAPI, pause/resume, cancel, local HTTP yt-dlp, and mpv checks passed) |
-| 8 | X11 GUI launch & visual screenshot capture (`dark.png`, `light.png`, `light_warn.png`) | `0` | PASS (visually inspected all 3 screenshots; all buttons/labels high-contrast in both themes) |
+| 6 | `dotnet run --project tests/Isuru.VC.Checks -c Release --no-build` | `0` | PASS (all unit, GPU scenario matrix, subtitle, sync, ZIP security, mpv config & plugin rollback checks passed) |
+| 7 | `dotnet run --project tests/Isuru.VC.Checks -c Release --no-build -- --media` | `0` | PASS (all unit + real FFmpeg, real GPU probe, VAAPI, instant MKV/MP4 muxing, pause/resume, cancel, local HTTP yt-dlp, and live headless mpv JSON IPC checks passed) |
+| 8 | X11 GUI launch & visual screenshot capture (Dark & Light themes + stale `h264_nvenc` fallback banner) | `0` | PASS (visually inspected screenshots; 6-tab layout & button contrast verified in both themes) |
 | 9 | `dotnet publish src/Isuru.VC.Desktop -c Release -r linux-x64 --self-contained true -o artifacts/linux-x64` | `0` | PASS |
 | 10 | `dotnet publish src/Isuru.VC.Desktop -c Release -r win-x64 --self-contained true -o artifacts/win-x64` | `0` | PASS (cross-published only; Windows runtime NOT TESTED) |
-| 11 | `XDG_CONFIG_HOME=... timeout -s TERM 5 ./artifacts/linux-x64/Isuru.VC.Desktop` (X11) | `0` | PASS (window `0x580000f` opened cleanly, zero stderr errors) |
+| 11 | `XDG_CONFIG_HOME=... timeout -s TERM 5 ./artifacts/linux-x64/Isuru.VC.Desktop` (X11) | `0` | PASS (window opened cleanly, zero stderr errors) |
 
-## 3. Feature Test Matrix (Linux X11 vs Windows)
+## 4. Feature Test Matrix (Linux X11 vs Windows)
 
 | Feature / Test Area | Linux (Ubuntu 24.04 X11) | Windows 10/11 | Notes |
 |---|---|---|---|
 | .NET 10 restore, build, vulnerability scan | **PASS** | NOT TESTED (CI covers build) | 0 warnings, 0 errors, 0 CVEs |
 | 16 original encoders × 3 modes (48 presets) | **PASS** (unit) | NOT TESTED | Verified against FFmpeg help & upstream AMF/VVenC source |
+| Real GPU hardware probing, 8-bit/10-bit split, dropdown filtering, cache invalidation, stale saved encoder fallback | **PASS** | NOT TESTED | All synthetic GPU matrix cases (CPU-only, NVIDIA, Intel, AMD, hybrid, driver failure) + real dual-GPU Linux host probe passed |
 | CPU encoders (`libxvid`, `libx264`, `libx265`, `libvpx-vp9`, `libsvtav1`, `libaom-av1`) | **PASS** | NOT TESTED | Real FFmpeg encode + FFprobe validation |
-| `libvvenc` (VVC) | **NOT TESTED** (absent in Ubuntu 24.04 FFmpeg) | NOT TESTED | Preset verified against upstream `libvvenc.c` |
-| NVIDIA NVENC (`h264/hevc/av1_nvenc`) | **NOT TESTED** (no NVIDIA GPU on host) | NOT TESTED | Options verified via `ffmpeg -h encoder=*_nvenc` |
-| AMD AMF (`h264/hevc/av1_amf`) | **NOT TESTED** (AMF not built into Ubuntu FFmpeg) | NOT TESTED | Fixed `hevc_amf` `-qp_b` bug via upstream `amfenc_hevc.c` |
-| Intel QSV (`h264/hevc/av1_qsv`) | **FAIL/UNAVAILABLE** (MFX session `-9`; no Intel MFX runtime) | NOT TESTED | App safely probes & reports failure without silent fallback |
+| `libvvenc` (VVC) | **NOT TESTED** (absent in Ubuntu 24.04 FFmpeg) | NOT TESTED | Excluded cleanly as `NotCompiledIntoFfmpeg` |
+| NVIDIA NVENC (`h264/hevc/av1_nvenc`) | **NOT TESTED** (no NVIDIA GPU on host) | NOT TESTED | Excluded cleanly as `HardwareNotFound` |
+| AMD AMF (`h264/hevc/av1_amf`) | **NOT TESTED** (AMF not built into Ubuntu FFmpeg) | NOT TESTED | Excluded cleanly as `NotCompiledIntoFfmpeg`; fixed `hevc_amf` `-qp_b` bug |
+| Intel QSV (`h264/hevc/av1_qsv`) | **EXCLUDED SAFELY** (`DriverOrRuntimeUnavailable`, MFX `-9`) | NOT TESTED | Correctly hidden from converter dropdown |
 | Linux VAAPI (`h264_vaapi`, `hevc_vaapi`) | **PASS** | N/A (Linux-only) | Verified `h264_vaapi` on Intel `renderD128` and `hevc_vaapi` on AMD `renderD129` |
-| Linux VAAPI (`av1_vaapi`) | **NOT AVAILABLE** (host GPUs lack AV1 encode) | N/A | Correctly excluded by runtime hardware probe |
+| Linux VAAPI (`av1_vaapi`) | **EXCLUDED SAFELY** (`UnsupportedCodec`) | N/A | Correctly hidden from converter dropdown |
 | All containers (`mp4`, `mkv`, `avi`, `mov`, `flv`, `webm`) + MP3 audio-only | **PASS** | NOT TESTED | All 6 video containers + MP3 verified via FFprobe |
-| Scaling, aspect-ratio padding, odd dims (`321×241`→`320×240`), 90° rotation | **PASS** | NOT TESTED | Verified exact output dimensions with FFprobe |
-| Video-only input (no audio stream) | **PASS** | NOT TESTED | `-map 0:a:0?` succeeds cleanly |
-| Subtitles (UTF-16 BOM SRT, spaces, apostrophes, Unicode path) | **PASS** | NOT TESTED | Normalized to UTF-8 without BOM in private per-job dir |
-| Safe output naming (collisions, same-stem folders, dotted names, traversal guard) | **PASS** | NOT TESTED | Never overwrites inputs or existing files |
-| Live FFmpeg Pause & Resume | **PASS** (`SIGSTOP`/`SIGCONT`) | NOT TESTED (`NtSuspendProcess`) | Confirmed `/proc/<pid>/stat` state `'T'` and valid output |
-| Live FFmpeg Cancellation & temp cleanup | **PASS** | NOT TESTED | Clean `OperationCanceledException`, no orphan processes |
-| `yt-dlp` video download + progress template (local HTTP fixture) | **PASS** | NOT TESTED | Tested with `Tools.DownloadArgs` + `RunningJob` |
-| `yt-dlp` 192K MP3 download + FFmpeg extraction (local HTTP fixture) | **PASS** | NOT TESTED | Verified MP3 output duration via FFprobe |
-| `yt-dlp` optional local Netscape cookies + log redaction | **PASS** | NOT TESTED | Confirmed cookie sent to local server & masked in logs |
-| `yt-dlp` live public internet site / playlist / authenticated account / `-U` self-update | **NOT TESTED** | NOT TESTED | Manual test steps provided below |
-| `mpv` local playback (`--sid=1`, `--script-opts-append`, `--`) | **PASS** (headless `--vo=null --ao=null`) | NOT TESTED | Exited `0` cleanly on converted MP4 |
-| `mpv` online URL playback + GUI window | **NOT TESTED** | NOT TESTED | Manual test steps provided below |
-| Avalonia GUI launch & Dark/Light theme visual verification | **PASS** (X11 screenshots) | NOT TESTED | Verified Dark, Light, and Light+warning states visually |
+| Scaling, aspect-ratio padding, odd dims (`321×241`→`320×240`), 90° rotation, video-only input | **PASS** | NOT TESTED | Verified exact output dimensions with FFprobe |
+| Subtitle parsing (movies/series/Unicode/Sinhala), 64-bit OpenSubtitles moviehash, matcher ranking, mocked OpenSubtitles & SubDL HTTP providers, local offline provider | **PASS** | NOT TESTED | Mocked HTTP + local folder tests in `Stage2To12Tests.cs` |
+| Safe ZIP extraction (zip-slip, zip-bomb, executable rejection) + UTF-8/UTF-16/Sinhala/ASS preservation | **PASS** | NOT TESTED | Verified in `Stage2To12Tests.cs` |
+| Instant MKV merge (`-c copy`, 2 languages English + Sinhala, Default/Forced flags, chapters preserved) | **PASS** | NOT TESTED | Real FFmpeg mux + FFprobe stream/disposition/chapter verification |
+| Instant MP4 merge (`-c copy -c:s mov_text`) + Styled burn-in (`BurnInStyle`) | **PASS** | NOT TESTED | Real FFmpeg mux + FFprobe `mov_text` verification |
+| Subtitle Sync (ms offset, 23.976→25 FPS conversion, two-point sync, atomic write) | **PASS** | NOT TESTED | Verified exact timestamps in `Stage2To12Tests.cs`; live `ffsubsync` NOT TESTED (not installed) |
+| Live OpenSubtitles.com & SubDL internet API queries | **NOT TESTED** (requires user API keys) | NOT TESTED | Mocked HTTP protocol & error handling (401/429/timeout) tested |
+| SecretStore (API key protection) | **PASS** (`0600` private file) | NOT TESTED (Windows DPAPI) | Never writes secrets to `settings.json` or logs |
+| Managed `mpv-config/`, fallback OSC vs `uosc`, safe `input.conf` (delete disabled), `uosc`/`thumbfast` staged install & rollback | **PASS** | NOT TESTED | Verified isolation from `~/.config/mpv` and rollback on failed update |
+| Live `mpv` JSON IPC (`sub-add` without restart, `sub-delay`, same-PID check, stale-media guard, socket cleanup) | **PASS** (headless `--vo=null --ao=null` on Unix socket `0700`) | NOT TESTED (Windows Named Pipe) | Verified against real `mpv 0.37.0` |
+| Live FFmpeg Pause & Resume + Cancellation | **PASS** (`SIGSTOP`/`SIGCONT`) | NOT TESTED (`NtSuspendProcess`) | Confirmed `/proc/<pid>/stat` state `'T'` and valid output |
+| `yt-dlp` video, 192K MP3, optional cookies + subtitle args + log redaction | **PASS** (local HTTP fixture) | NOT TESTED | Live public site/playlist/authenticated downloads NOT TESTED |
+| Avalonia 6-tab GUI launch & Dark/Light theme visual verification | **PASS** (X11 screenshots) | NOT TESTED | Verified Dark & Light themes + stale encoder fallback banner |
 | Native Wayland GUI | **NOT TESTED** | N/A | Avalonia 11 targets X11/XWayland on Linux |
 | Published self-contained binary launch | **PASS** (`linux-x64`) | NOT TESTED (`win-x64` built only) | Launched `artifacts/linux-x64/Isuru.VC.Desktop` on X11 |
-| Setup scripts (`setup-linux.sh`, `setup-windows.ps1`) | `setup-linux.sh` syntax + package check **PASS** (did not run `sudo`) | `setup-windows.ps1` **NOT TESTED** | Audit verified WinGet IDs and Ubuntu 24.04 package names |
+| Git hygiene (`.gitignore`, 0 tracked `artifacts/`/`bin/`/`obj/` files) | **PASS** | **PASS** | 1,150 generated files removed from Git index via `git rm -r --cached` |
 
-## 4. Remaining Risks & Limitations
+## 5. Remaining Risks & Limitations
 
-1. **Windows Runtime Not Executed**: `win-x64` compiled and published cleanly, but `NtSuspendProcess`/`NtResumeProcess`, Win32 file/folder dialogs, `explorer.exe` folder open, and `setup-windows.ps1` must be validated on an actual Windows 10/11 machine.
-2. **Vendor GPU Hardware Encoders**: `*_nvenc`, `*_amf`, `*_qsv`, and `libvvenc` were validated by command/option inspection and upstream FFmpeg source review, not executed on matching vendor GPU hardware/drivers.
-3. **Live Site Downloads & Playlists**: Because third-party video sites frequently change extractors and require authorized accounts/network access, live YouTube/playlist/pause-resume/online-mpv tests require manual execution with your own authorized URLs.
+1. **Windows Runtime Not Executed**: `win-x64` compiled and published cleanly, but `NtSuspendProcess`/`NtResumeProcess`, Windows DPAPI `SecretStore`, Windows Named Pipe `MpvController`, Win32 file/folder dialogs, `explorer.exe` folder open, and `setup-windows.ps1` must be validated on an actual Windows 10/11 machine.
+2. **Vendor GPU Hardware Encoders**: `*_nvenc`, `*_amf`, `*_qsv`, and `libvvenc` were validated by command/option inspection, synthetic GPU matrix tests, and upstream FFmpeg source review, not executed on matching vendor GPU hardware/drivers.
+3. **Live Online Providers & Downloads**: Live OpenSubtitles.com / SubDL API calls (require user API keys), live `uosc`/`thumbfast` GitHub archive downloads, live `ffsubsync` audio alignment, and live YouTube/playlist/online-mpv sessions require manual testing with network access and credentials.
 4. **Native Wayland**: Tested on Ubuntu X11 (`DISPLAY=:0`); on Wayland sessions, Avalonia 11 runs via XWayland.
 5. **Download Pause Semantics**: Pausing a download stops `yt-dlp` and retains `.part` files for `--continue` resume; live streams or in-flight FFmpeg muxing phases may restart from the beginning rather than mid-mux.
 
-## 5. Manual Verification Checklist (Windows & Live Media)
+## 6. Manual Verification Checklist (Windows & Live Media)
 
 1. **Windows 10/11**:
    - Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1`, reopen PowerShell, run `scripts\check-tools.ps1`.
-   - Run `dotnet run --project tests/Isuru.VC.Checks -c Release -- --media` to verify FFmpeg, pause/resume (`NtSuspendProcess`), local HTTP `yt-dlp`, and `mpv` on Windows.
-   - Launch `artifacts\win-x64\Isuru.VC.Desktop.exe`, toggle Dark/Light theme, test drag/drop, file/folder pickers, and test NVIDIA/AMD/Intel GPU encoders present on the machine.
-2. **Live Online Download & Playback**:
-   - Paste an authorized public URL in `02 Download`, verify progress/speed/ETA, test `Pause (keep partial)` → `Resume download`, test `MP3 audio`, test playlist checkbox, and test `Play URL` in `mpv`.
-   - Verify `04 Tools & activity` → `Update yt-dlp` displays appropriate status or package-manager upgrade command.
+   - Run `dotnet run --project tests/Isuru.VC.Checks -c Release -- --media` to verify FFmpeg, GPU probing, instant MKV/MP4 muxing, `NtSuspendProcess` pause/resume, Named Pipe `mpv` IPC, and local HTTP `yt-dlp` on Windows.
+   - Launch `artifacts\win-x64\Isuru.VC.Desktop.exe`, toggle Dark/Light theme, inspect `05 Tools & Plugins` → **Hardware & Encoder Diagnostics**, and test NVIDIA/AMD/Intel GPU encoders present on the machine.
+2. **Live Subtitles & Modern mpv**:
+   - In `04 Subtitles & Merge`, configure an OpenSubtitles.com or SubDL API key (stored securely, never in `settings.json`), search for a video file, download a subtitle, test **Instant MKV Merge** / **Instant MP4 Merge**, and click **Send to Player**.
+   - In `05 Tools & Plugins`, install `uosc` and `thumbfast`, then play a video in `03 Player` and test live subtitle attachment (`Attach Subtitle`) and delay nudges (`±100ms`/`±500ms`) without restarting playback.
+3. **Live Online Download & Playback**:
+   - Paste an authorized public URL in `02 Download`, test optional subtitle download, verify progress/speed/ETA, test `Pause (keep partial)` → `Resume download`, test `MP3 audio`, test playlist checkbox, and test `Play URL` in `mpv`.
 
-## 6. Setup, Build, Run, and Publish Instructions
+## 7. Setup, Build, Run, and Publish Instructions
 
 ### Ubuntu / Debian Linux
 ```bash
-cd Isurus-VC-Next
+cd Isuru-s-VC-Revamp
 bash scripts/setup-linux.sh
 export PATH="$HOME/.dotnet:$HOME/.local/bin:$HOME/.deno/bin:$PATH"
 bash scripts/check-tools.sh
@@ -93,7 +113,7 @@ dotnet run --project src/Isuru.VC.Desktop -c Release
 
 ### Windows (PowerShell)
 ```powershell
-cd Isurus-VC-Next
+cd Isuru-s-VC-Revamp
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 # Close and reopen PowerShell to refresh PATH
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-tools.ps1

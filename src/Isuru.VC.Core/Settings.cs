@@ -2,6 +2,10 @@ using System.Text.Json;
 
 namespace Isuru.VC.Core;
 
+/// <summary>
+/// Persists non-sensitive user preferences to settings.json.
+/// Never stores cookies, API keys, passwords, or auth tokens.
+/// </summary>
 public sealed class AppSettings
 {
     public string Theme { get; set; } = "Dark";
@@ -15,9 +19,35 @@ public sealed class AppSettings
     public string DownloadType { get; set; } = "Video + audio";
     public string Quality { get; set; } = "Best available";
     public bool Playlist { get; set; }
+    public bool DownloadSubtitles { get; set; }
+    public string DownloadSubtitleLanguages { get; set; } = "en,si";
     public string DownloadFolder { get; set; } = "";
     public int Fragments { get; set; } = 16;
+
+    // Player & managed mpv preferences
     public bool Fullscreen { get; set; } = true;
+    public bool PlayerHardwareDecoding { get; set; } = true;
+    public bool PlayerResumePosition { get; set; } = true;
+    public string PlayerSubtitleLanguages { get; set; } = "en,eng,si,sin";
+    public string PlayerAudioLanguages { get; set; } = "en,eng,ja,jpn";
+    public int PlayerSubtitleFontSize { get; set; } = 44;
+    public int PlayerSubtitlePosition { get; set; } = 96;
+    public double PlayerSpeed { get; set; } = 1.0;
+    public string PlayerScreenshotFolder { get; set; } = "";
+    public string PlayerStreamingQuality { get; set; } = "Best available";
+    public bool PlayerAutoLoadSubtitles { get; set; } = true;
+    public bool UseManagedMpvConfig { get; set; } = true;
+    public bool EnableUoscUi { get; set; } = true;
+    public bool EnableThumbfast { get; set; }
+
+    // Subtitle workspace preferences (no API keys!)
+    public List<string> PreferredSubtitleLanguages { get; set; } = ["en", "si"];
+    public bool EnableOpenSubtitles { get; set; } = true;
+    public bool EnableSubDl { get; set; } = true;
+    public bool EnableLocalSubtitles { get; set; } = true;
+    public string SubtitleSaveFolder { get; set; } = "";
+    public bool SaveSubtitlesNextToVideo { get; set; } = true;
+
     public bool DesktopNotifications { get; set; } = true;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -40,8 +70,13 @@ public sealed class AppSettings
             var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
             if (loaded == null) return new AppSettings();
             loaded.Fragments = Math.Clamp(loaded.Fragments, 1, 16);
+            loaded.PlayerSubtitleFontSize = Math.Clamp(loaded.PlayerSubtitleFontSize, 16, 90);
+            loaded.PlayerSubtitlePosition = Math.Clamp(loaded.PlayerSubtitlePosition, 0, 100);
+            loaded.PlayerSpeed = Math.Clamp(loaded.PlayerSpeed <= 0 ? 1.0 : loaded.PlayerSpeed, 0.25, 4.0);
             if (loaded.Theme is not ("Dark" or "Light")) loaded.Theme = "Dark";
             if (!EncodingPlan.Formats.Contains(loaded.Format)) loaded.Format = "mp4";
+            if (loaded.PreferredSubtitleLanguages is null or { Count: 0 })
+                loaded.PreferredSubtitleLanguages = ["en"];
             return loaded;
         }
         catch

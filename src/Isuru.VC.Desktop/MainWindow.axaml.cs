@@ -35,7 +35,7 @@ public partial class MainWindow : Window
             else
             {
                 vm.SaveSettings();
-                vm.StopPlayer();
+                vm.Dispose();
             }
         };
 
@@ -203,20 +203,9 @@ public partial class MainWindow : Window
         if (await Folder("Download destination") is { } f) vm.DownloadFolder = f;
     }
 
-    private async void PlayerFile_Click(object? s, RoutedEventArgs e)
-    {
-        var f = await Files("Choose media");
-        if (f.Length > 0) vm.PlayerInput = f[0];
-    }
-
     private async void PasteUrl_Click(object? s, RoutedEventArgs e)
     {
         if (Clipboard != null && await Clipboard.TryGetTextAsync() is { } t) vm.Url = t.Trim();
-    }
-
-    private async void PastePlayer_Click(object? s, RoutedEventArgs e)
-    {
-        if (Clipboard != null && await Clipboard.TryGetTextAsync() is { } t) vm.PlayerInput = t.Trim();
     }
 
     private void ToggleTheme()

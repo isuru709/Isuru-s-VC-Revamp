@@ -1,9 +1,10 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:views="clr-namespace:Isuru.VC.Desktop.Views"
         x:Class="Isuru.VC.Desktop.MainWindow"
         Title="Isuru's VC · Media Studio"
-        Width="1200" Height="820"
-        MinWidth="820" MinHeight="620"
+        Width="1240" Height="840"
+        MinWidth="860" MinHeight="640"
         WindowStartupLocation="CenterScreen">
   <Window.KeyBindings>
     <KeyBinding Gesture="Ctrl+T" Command="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=DataContext.RefreshToolsCommand}" />
@@ -27,7 +28,7 @@
                      FontSize="26"
                      FontWeight="Bold"
                      Foreground="{DynamicResource HeaderTitleBrush}" />
-          <TextBlock Text="Convert · compress · download · play"
+          <TextBlock Text="Convert · compress · download · subtitles · play"
                      FontSize="12.5"
                      Foreground="{DynamicResource HeaderSubtitleBrush}" />
         </StackPanel>
@@ -38,9 +39,9 @@
                   Click="Theme_Click"
                   ToolTip.Tip="Switch between Dark and Light themes (Ctrl+Shift+T)" />
           <Button Classes="header"
-                  Content="Check tools"
+                  Content="Check tools &amp; GPUs"
                   Command="{Binding RefreshToolsCommand}"
-                  ToolTip.Tip="Detect FFmpeg, FFprobe, yt-dlp, mpv, Deno, and encoders" />
+                  ToolTip.Tip="Verify FFmpeg, FFprobe, GPU encoders, yt-dlp, mpv, Deno, and plugins" />
           <Button Classes="header"
                   Content="Website"
                   Click="Website_Click"
@@ -49,8 +50,8 @@
       </Grid>
     </Border>
 
-    <!-- Main Workspace Tabs -->
-    <TabControl x:Name="MainTabs" Grid.Row="1">
+    <!-- 6-Tab Workspace -->
+    <TabControl x:Name="MainTabs" Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex}">
       <!-- TAB 01: CONVERT -->
       <TabItem Header="01  Convert">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -81,7 +82,7 @@
 
                   <Grid>
                     <ListBox x:Name="QueueList"
-                             Height="210"
+                             Height="205"
                              ItemsSource="{Binding Files}"
                              SelectedItem="{Binding SelectedFile}"
                              IsEnabled="{Binding ConversionIdle}"
@@ -160,18 +161,20 @@
               </Border>
             </StackPanel>
 
-            <!-- Right Column: Encoding Settings + Progress & Actions -->
+            <!-- Right Column: Verified Encoding Settings + Progress & Actions -->
             <StackPanel Grid.Column="1" Spacing="12">
               <Border Classes="card">
                 <StackPanel Spacing="10" IsEnabled="{Binding ConversionIdle}">
                   <TextBlock Classes="h2" Text="Encoding settings" />
 
-                  <Grid ColumnDefinitions="*,1.5*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+                  <Grid ColumnDefinitions="*,1.6*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
                     <TextBlock Classes="label" Text="Format" />
-                    <TextBlock Grid.Column="1" Classes="label" Text="Encoder" />
+                    <TextBlock Grid.Column="1" Classes="label" Text="Verified encoder" />
                     <ComboBox Grid.Row="1" ItemsSource="{Binding Formats}" SelectedItem="{Binding Format}" HorizontalAlignment="Stretch" />
-                    <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Encoders}" SelectedItem="{Binding Encoder}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" />
+                    <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Encoders}" SelectedItem="{Binding Encoder}" HorizontalAlignment="Stretch" IsEnabled="{Binding IsVideo}" PlaceholderText="Verifying encoders…" />
                   </Grid>
+
+                  <TextBlock Classes="muted" FontSize="12" Text="{Binding EncoderDetectionNotice}" />
 
                   <!-- Inline compatibility warning banner -->
                   <Border Classes="warning" IsVisible="{Binding HasCompatibilityWarning}">
@@ -204,13 +207,18 @@
                               IsEnabled="{Binding CanToggle10Bit}" />
                   </StackPanel>
 
-                  <StackPanel Spacing="4" IsEnabled="{Binding IsVideo}">
-                    <TextBlock Classes="label" Text="Optional SRT subtitle (burn-in)" />
+                  <StackPanel Spacing="6" IsEnabled="{Binding IsVideo}">
+                    <TextBlock Classes="label" Text="Optional SRT subtitle (permanent burn-in)" />
                     <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
                       <TextBox Watermark="No subtitle file selected" Text="{Binding Subtitle}" />
                       <Button Grid.Column="1" Content="Browse SRT" Click="Subtitle_Click" />
                       <Button Grid.Column="2" Content="Clear" Command="{Binding ClearSubtitleCommand}" />
                     </Grid>
+                    <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="4">
+                      <Button Content="Find subtitle online" Command="{Binding FindSubtitleForConverterFileCommand}" />
+                      <Button Content="Use downloaded sub" Command="{Binding UseDownloadedSubtitleInConverterCommand}" />
+                      <Button Content="Instant soft merge…" Command="{Binding OpenSubtitlesWorkspaceFromConverterCommand}" ToolTip.Tip="Open Subtitles &amp; Merge workspace for instant no-reencode MKV/MP4 subtitle merging" />
+                    </WrapPanel>
                   </StackPanel>
                 </StackPanel>
               </Border>
@@ -279,7 +287,15 @@
                     </StackPanel>
                   </Grid>
 
-                  <CheckBox Content="Download entire playlist (--yes-playlist)" IsChecked="{Binding Playlist}" />
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="14" LineSpacing="6">
+                    <CheckBox Content="Download entire playlist (--yes-playlist)" IsChecked="{Binding Playlist}" />
+                    <CheckBox Content="Download website subtitles when available" IsChecked="{Binding DownloadSubtitles}" IsEnabled="{Binding VideoDownload}" />
+                  </WrapPanel>
+
+                  <Grid ColumnDefinitions="Auto,220" ColumnSpacing="8" IsVisible="{Binding DownloadSubtitles}">
+                    <TextBlock Classes="label" Text="Subtitle languages:" VerticalAlignment="Center" />
+                    <TextBox Grid.Column="1" Text="{Binding DownloadSubtitleLanguages}" Watermark="en,si" />
+                  </Grid>
 
                   <StackPanel Spacing="4">
                     <TextBlock Classes="label" Text="Download folder" />
@@ -302,6 +318,8 @@
                   <Button Content="Play URL" Command="{Binding PlayUrlCommand}" />
                   <Button Content="Pause (keep partial)" Command="{Binding PauseDownloadCommand}" IsEnabled="{Binding IsDownloading}" />
                   <Button Classes="danger" Content="Stop" Command="{Binding StopDownloadCommand}" IsEnabled="{Binding CanStopDownload}" />
+                  <Button Content="Open downloaded in Player" Command="{Binding OpenDownloadedInPlayerCommand}" IsEnabled="{Binding HasCompletedDownload}" />
+                  <Button Content="Find/Merge subtitles…" Command="{Binding OpenDownloadedInSubtitlesCommand}" IsEnabled="{Binding HasCompletedDownload}" />
                 </WrapPanel>
               </StackPanel>
             </Border>
@@ -324,108 +342,60 @@
 
       <!-- TAB 03: PLAYER -->
       <TabItem Header="03  Player">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Spacing="12" Margin="0,12,8,6" MaxWidth="820" HorizontalAlignment="Left">
-            <Border Classes="card">
-              <StackPanel Spacing="12">
-                <StackPanel Spacing="2">
-                  <TextBlock Classes="h2" Text="Local and online playback" />
-                  <TextBlock Classes="muted" Text="Launches lightweight mpv in its own window with subtitles enabled (--sid=1). Supports local media files and yt-dlp-compatible URLs." />
-                </StackPanel>
+        <views:PlayerView DataContext="{Binding Player}" />
+      </TabItem>
 
-                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-                  <TextBox Text="{Binding PlayerInput}" Watermark="Select a local media file or paste an HTTP/HTTPS URL" />
-                  <Button Grid.Column="1" Content="Browse" Click="PlayerFile_Click" />
-                  <Button Grid.Column="2" Content="Paste" Click="PastePlayer_Click" />
+      <!-- TAB 04: SUBTITLES & MERGE -->
+      <TabItem Header="04  Subtitles &amp; Merge">
+        <views:SubtitleWorkspaceView DataContext="{Binding Subtitles}" />
+      </TabItem>
+
+      <!-- TAB 05: TOOLS & PLUGINS -->
+      <TabItem Header="05  Tools &amp; Plugins">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="12" Margin="0,12,8,6">
+            <views:HardwareDiagnosticsView DataContext="{Binding Hardware}" />
+            <views:PluginManagerView DataContext="{Binding Plugins}" />
+
+            <Border Classes="card">
+              <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                  <TextBlock Classes="h2" Text="Activity log &amp; general actions" VerticalAlignment="Center" />
+                  <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                    <CheckBox Content="Desktop notifications" IsChecked="{Binding DesktopNotifications}" VerticalAlignment="Center" />
+                    <Button Content="Update yt-dlp" Command="{Binding UpdateCommand}" IsEnabled="{Binding DownloadEditable}" />
+                    <Button Content="Copy log" Click="CopyLog_Click" />
+                    <Button Content="Clear log" Command="{Binding ClearLogCommand}" />
+                  </WrapPanel>
                 </Grid>
 
-                <CheckBox Content="Start fullscreen (--fullscreen)" IsChecked="{Binding Fullscreen}" />
-                <TextBlock Classes="muted" Text="{Binding CookiesBadgeText}" />
-
-                <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
-                  <Button Classes="primary" Content="Play media" Command="{Binding PlayCommand}" />
-                  <Button Classes="danger" Content="Close player" Command="{Binding StopPlayerCommand}" />
-                </WrapPanel>
-
-                <Border Classes="subtle">
-                  <TextBlock Text="{Binding PlayerStatus}" TextWrapping="Wrap" />
-                </Border>
+                <TextBox Text="{Binding Log}"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         Height="190"
+                         FontFamily="monospace"
+                         FontSize="12"
+                         VerticalContentAlignment="Top" />
               </StackPanel>
             </Border>
           </StackPanel>
         </ScrollViewer>
       </TabItem>
 
-      <!-- TAB 04: TOOLS & ACTIVITY -->
-      <TabItem Header="04  Tools &amp; activity">
-        <Grid RowDefinitions="Auto,Auto,*" Margin="0,12,8,6" RowSpacing="12">
-          <Border Classes="card">
-            <StackPanel Spacing="10">
-              <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Classes="h2" Text="Dependency health &amp; diagnostics" />
-                <CheckBox Grid.Column="1" Content="Desktop notifications" IsChecked="{Binding DesktopNotifications}" />
-              </Grid>
-
-              <ItemsControl ItemsSource="{Binding ToolChecks}">
-                <ItemsControl.ItemsPanel>
-                  <ItemsPanelTemplate>
-                    <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8" />
-                  </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate>
-                    <Border Classes="subtle" Padding="10,6" ToolTip.Tip="{Binding Detail}">
-                      <StackPanel Orientation="Horizontal" Spacing="8">
-                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                        <TextBlock Text="FOUND" IsVisible="{Binding Found}" Foreground="{DynamicResource BadgeFoundFgBrush}" FontWeight="Bold" FontSize="11.5" VerticalAlignment="Center" />
-                        <TextBlock Text="MISSING" IsVisible="{Binding !Found}" Foreground="{DynamicResource BadgeMissingFgBrush}" FontWeight="Bold" FontSize="11.5" VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-
-              <TextBlock Text="{Binding ToolsStatus}" Classes="muted" />
-
-              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
-                <Button Content="Refresh / detect encoders" Command="{Binding RefreshToolsCommand}" />
-                <Button Content="Test selected encoder" Command="{Binding TestEncoderCommand}" />
-                <Button Content="Update yt-dlp" Command="{Binding UpdateCommand}" IsEnabled="{Binding DownloadEditable}" />
-              </WrapPanel>
-            </StackPanel>
-          </Border>
-
-          <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-            <TextBlock Classes="h2" Text="Activity log" VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-              <Button Content="Copy log" Click="CopyLog_Click" />
-              <Button Content="Clear log" Command="{Binding ClearLogCommand}" />
-            </StackPanel>
-          </Grid>
-
-          <TextBox Grid.Row="2"
-                   Text="{Binding Log}"
-                   IsReadOnly="True"
-                   AcceptsReturn="True"
-                   TextWrapping="Wrap"
-                   FontFamily="monospace"
-                   FontSize="12.5"
-                   VerticalContentAlignment="Top" />
-        </Grid>
-      </TabItem>
-
-      <!-- TAB 05: HELP & GUIDE -->
-      <TabItem Header="05  Help">
+      <!-- TAB 06: HELP -->
+      <TabItem Header="06  Help">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <StackPanel Spacing="12" Margin="0,12,8,6">
             <Border Classes="card">
               <StackPanel Spacing="8">
-                <TextBlock Classes="h2" Text="Quick guide &amp; encoder reference" />
-                <TextBlock Classes="muted" Text="• Software encoders (libx264, libx265, libvpx-vp9, libsvtav1, libaom-av1, libxvid, libvvenc) work on any CPU without GPU driver requirements." />
-                <TextBlock Classes="muted" Text="• GPU encoders (NVIDIA NVENC, AMD AMF, Intel QSV, and verified Linux VAAPI) require compatible GPU hardware and drivers. Each job probes your selected encoder before starting and never silently degrades to another encoder." />
-                <TextBlock Classes="muted" Text="• Profiles: Compress (96 kbps audio, smaller files) · Fast (128 kbps audio, quicker encode) · Quality (256 kbps audio, higher detail)." />
-                <TextBlock Classes="muted" Text="• Output safety: existing files and inputs are never overwritten; each file encodes to a temporary file on the same drive and moves cleanly on success." />
-                <TextBlock Classes="muted" Text="• Keyboard shortcuts: Ctrl+O add files · Delete remove selected file · Enter in path box adds file · Ctrl+Shift+T toggle Dark/Light theme." />
+                <TextBlock Classes="h2" Text="Quick guide &amp; architecture reference" />
+                <TextBlock Classes="muted" Text="• Verified GPU &amp; Software Encoders: Isuru's VC probes real GPU hardware and bit-depth support (8-bit and 10-bit separately) before populating the Converter dropdown. Unsupported NVIDIA/AMD/Intel encoders are hidden from the dropdown and explained in Tools &amp; Plugins." />
+                <TextBlock Classes="muted" Text="• Subtitles &amp; Instant Merge: Select a local video (or search manually), rank results by moviehash/release/FPS/language (English, Sinhala, and more), preview, download safely, apply live to mpv via JSON IPC without restarting playback, or instantly soft-merge into MKV/MP4 with zero video re-encoding." />
+                <TextBlock Classes="muted" Text="• Subtitle Synchronization: Shift by milliseconds, convert FPS (e.g. 23.976 → 25), or run two-point sync without modifying the original file." />
+                <TextBlock Classes="muted" Text="• Modern mpv Player: Uses a private app-managed mpv-config directory with optional uosc modern UI and thumbfast timeline thumbnails, leaving your personal mpv configuration untouched." />
+                <TextBlock Classes="muted" Text="• Profiles &amp; Safety: Compress (96k audio), Fast (128k audio), Quality (256k audio). Existing media is never overwritten; API keys and cookies are never stored in settings.json or logged." />
+                <TextBlock Classes="muted" Text="• Keyboard shortcuts: Ctrl+O add files · Delete remove selected file · Enter in path box adds file · Ctrl+Shift+T toggle Dark/Light theme · Alt+S search online subtitles inside mpv (with uosc)." />
                 <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" Margin="0,6,0,0">
                   <Button Classes="primary" Content="Visit isuruhub.site" Click="Website_Click" />
                   <Button Content="Open README.md" Click="OpenReadme_Click" />

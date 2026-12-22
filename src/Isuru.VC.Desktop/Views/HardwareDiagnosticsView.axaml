@@ -1,0 +1,81 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Isuru.VC.Desktop.Views.HardwareDiagnosticsView">
+  <StackPanel Spacing="12">
+    <Border Classes="card">
+      <StackPanel Spacing="10">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+          <StackPanel Spacing="2">
+            <TextBlock Classes="h2" Text="GPU &amp; Hardware Encoder Diagnostics" />
+            <TextBlock Classes="muted" Text="{Binding SummaryText}" />
+          </StackPanel>
+          <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
+            <Button Classes="primary" Content="Refresh hardware" Command="{Binding RefreshHardwareCommand}" IsEnabled="{Binding CanScan}" />
+            <Button Content="Test all encoders" Command="{Binding TestAllEncodersCommand}" IsEnabled="{Binding CanScan}" />
+            <Button Content="Test selected" Command="{Binding TestSelectedEncoderCommand}" IsEnabled="{Binding CanScan}" />
+            <Button Content="Copy report" Click="CopyReport_Click" />
+          </WrapPanel>
+        </Grid>
+
+        <Border Classes="subtle">
+          <StackPanel Spacing="4">
+            <TextBlock Text="{Binding RecommendedText}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding FfmpegInfo}" Classes="muted" FontSize="12" />
+          </StackPanel>
+        </Border>
+
+        <TextBlock Classes="label" Text="Detected Graphics Adapters" />
+        <ItemsControl ItemsSource="{Binding DetectedGpus}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <Border Classes="subtle" Padding="10,7">
+                <StackPanel Spacing="2">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="{Binding Vendor}" FontWeight="Bold" />
+                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" MaxWidth="360" />
+                  </StackPanel>
+                  <TextBlock Classes="muted" FontSize="11.5">
+                    <Run Text="Node: " /><Run Text="{Binding RenderNode, TargetNullValue='N/A'}" />
+                    <Run Text="  •  PCI: " /><Run Text="{Binding PciId, TargetNullValue='N/A'}" />
+                    <Run Text="  •  Driver: " /><Run Text="{Binding DriverHint, TargetNullValue='N/A'}" />
+                  </TextBlock>
+                </StackPanel>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <TextBlock Classes="label" Text="Encoder Verification Matrix (Only verified encoders appear in the Converter dropdown)" Margin="0,4,0,0" />
+        <ListBox ItemsSource="{Binding Capabilities}"
+                 SelectedItem="{Binding SelectedCapability}"
+                 MaxHeight="280"
+                 Background="{DynamicResource SurfaceSubtleBrush}"
+                 BorderBrush="{DynamicResource CardBorderBrush}"
+                 BorderThickness="1"
+                 CornerRadius="8">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <Grid ColumnDefinitions="1.6*,1.2*,0.9*,1.6*" ColumnSpacing="10" Margin="2,4">
+                <StackPanel Grid.Column="0" Spacing="1">
+                  <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding EncoderId}" Classes="muted" FontSize="11.5" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding StatusDisplay}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding DeviceName}" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <TextBlock Grid.Column="2" Text="{Binding BitDepthSummary}" VerticalAlignment="Center" FontSize="12" />
+                <TextBlock Grid.Column="3" Text="{Binding FailureReason, TargetNullValue='Ready'}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</UserControl>

@@ -1,21 +1,21 @@
-# Isuru's VC — Media Studio (Next)
-A cross-platform migration of the VB.NET/WPF converter to C# / .NET 10 LTS / Avalonia `11.3.24` / CommunityToolkit.Mvvm `8.4.2`. Independent sibling project; does not modify the original `Isuru-s-VC` repository.
+# Isuru's VC — Media Studio (Revamp)
+A cross-platform C# / .NET 10 LTS / Avalonia `11.3.24` / CommunityToolkit.Mvvm `8.4.2` desktop media studio evolved from the original VB.NET/WPF `Isuru-s-VC` application. Independent sibling project; does not modify the original `Isuru-s-VC` repository.
 
 ## Quick start
-The app requires .NET 10 SDK (for building from source), FFmpeg + FFprobe, yt-dlp, Deno (modern YouTube support), and mpv. No binaries are bundled. The app resolves tools next to the executable, in a `tools/` folder, in standard user directories, or on `PATH`.
+The app requires .NET 10 SDK (for building from source), FFmpeg + FFprobe, yt-dlp, Deno (modern YouTube support), and mpv. No third-party binaries are bundled. The app resolves tools next to the executable, in a `tools/` folder, in standard user directories, or on `PATH`.
 
-Windows PowerShell (from `Isurus-VC-Next` root):
+Windows PowerShell (from `Isuru-s-VC-Revamp` root):
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
-# Close and reopen terminal to refresh PATH, cd back to Isurus-VC-Next.
+# Close and reopen terminal to refresh PATH, cd back to Isuru-s-VC-Revamp.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-tools.ps1
 dotnet restore Isuru.VC.slnx
 dotnet build Isuru.VC.slnx -c Release --no-restore
 dotnet run --project src/Isuru.VC.Desktop -c Release
 ```
-If WinGet cannot find mpv, obtain a trusted build via https://mpv.io/installation/ and place the portable distribution under `tools/` or add its directory to `PATH`. WinGet updates: `winget upgrade -e --id yt-dlp.yt-dlp`.
+If WinGet cannot find mpv, obtain a trusted build via https://mpv.io/installation/ and place the portable distribution under `tools/` or add its directory to `PATH`.
 
-Ubuntu/Debian terminal (from `Isurus-VC-Next` root):
+Ubuntu/Debian terminal (from `Isuru-s-VC-Revamp` root):
 ```bash
 bash scripts/setup-linux.sh
 export PATH="$HOME/.dotnet:$HOME/.local/bin:$HOME/.deno/bin:$PATH"
@@ -24,28 +24,34 @@ dotnet restore Isuru.VC.slnx
 dotnet build Isuru.VC.slnx -c Release --no-restore
 dotnet run --project src/Isuru.VC.Desktop -c Release
 ```
-Inspect `scripts/setup-linux.sh` before executing (uses `sudo apt-get` for system packages and user-local installers for .NET/Deno/pipx). For Linux VAAPI GPU encoding on Intel/AMD GPUs, ensure `intel-media-va-driver` or `mesa-va-drivers` is installed. Linux yt-dlp update: `pipx upgrade yt-dlp`. Avalonia 11 targets X11/XWayland on Linux.
+Inspect `scripts/setup-linux.sh` before executing (uses `sudo apt-get` for system packages and user-local installers for .NET/Deno/pipx). For Linux VAAPI GPU encoding on Intel/AMD GPUs, ensure `intel-media-va-driver` or `mesa-va-drivers` is installed. Avalonia 11 targets X11/XWayland on Linux.
 
 ## Testing
 ```bash
 dotnet run --project tests/Isuru.VC.Checks -c Release
 dotnet run --project tests/Isuru.VC.Checks -c Release -- --media
 ```
-The `--media` suite generates its own fixtures and runs real FFmpeg conversions (CPU encoders, all containers, MP3 extraction, UTF-16 SRT burn-in, odd dimensions, rotated portrait video, verified Linux VAAPI hardware encoding when present), live pause/resume and cancellation, local HTTP `yt-dlp` video/MP3/cookie downloads, and headless `mpv` playback.
+The `--media` suite generates its own fixtures and runs real FFmpeg conversions (CPU encoders, all containers, MP3 extraction, UTF-16 SRT burn-in, odd dimensions, rotated portrait video, real GPU hardware probe + verified Linux VAAPI encoding), real instant MKV multi-track (English + Sinhala + chapters) and MP4 (`mov_text`) subtitle muxing, subtitle sync & ZIP extraction security tests, live pause/resume and cancellation, local HTTP `yt-dlp` video/MP3/cookie downloads, and live headless `mpv` JSON IPC (`sub-add` without restart, `sub-delay`, stale-media guard).
 
 ## Publish
 ```bash
 dotnet publish src/Isuru.VC.Desktop -c Release -r win-x64 --self-contained true -o artifacts/win-x64
 dotnet publish src/Isuru.VC.Desktop -c Release -r linux-x64 --self-contained true -o artifacts/linux-x64
 ```
-These are self-contained folder deployments (no .NET runtime required); external media tools (`ffmpeg`, `ffprobe`, `yt-dlp`, `mpv`, `deno`) remain separate or can be placed in a local `tools/` subfolder.
+These are self-contained folder deployments (no .NET runtime required) and are excluded from Git via `.gitignore` (CI publishes release artifacts rather than committing binaries). External media tools (`ffmpeg`, `ffprobe`, `yt-dlp`, `mpv`, `deno`) remain separate or can be placed in a local `tools/` subfolder.
 
-## Key Features
-- **Convert**: Multi-file queue with drag/drop, reordering, per-file live status, all 16 original encoders (48 profiles) + verified Linux VAAPI encoders, all 13 resolutions, 7 containers (`mp4`, `avi`, `mkv`, `mov`, `flv`, `mp3`, `webm`), live format/encoder compatibility check, aspect-ratio padding, opt-in 10-bit, UTF-8/UTF-16 `.srt` burn-in, collision-safe output naming, true pause/resume, and safe cancellation.
-- **Download**: Authorized URL video+audio (Best/1080p/720p/480p, MKV merge) or 192 kbps MP3, playlists, concurrent fragments (1–16), speed/ETA/playlist progress, pause (keep partial) / resume / stop, optional local cookies (never persisted, masked in logs), and Play URL.
-- **Player**: Local file or URL playback via `mpv` (`--sid=1`, optional fullscreen, shared web cookies).
-- **Tools, Help & Themes**: Dependency health badges, encoder smoke test, `yt-dlp` updater, activity log, built-in Help guide, cookie-free JSON settings persistence, optional desktop notifications, and high-contrast Dark & Light themes.
+## Key Features (6-Tab Workspace)
+- **01 Convert**: Multi-file queue with drag/drop, reordering, per-file live status, **verified-only hardware & CPU encoders** (real FFmpeg 8-bit/10-bit GPU probing for NVENC, AMF, QSV, and Linux VAAPI per `/dev/dri/renderD*` node—broken/unsupported GPU encoders are never shown in the dropdown), all 16 original encoders (48 profiles) + verified VAAPI, all 13 resolutions, 7 containers (`mp4`, `avi`, `mkv`, `mov`, `flv`, `mp3`, `webm`), live format/encoder compatibility check, aspect-ratio padding, opt-in 10-bit, UTF-8/UTF-16 `.srt` burn-in, collision-safe output naming, true pause/resume, safe cancellation, and one-click send to **Subtitles & Merge** or **Player**.
+- **02 Download**: Authorized URL video+audio (Best/1080p/720p/480p, MKV merge) or 192 kbps MP3, optional subtitle sidecar download (`--write-subs --write-auto-subs --sub-langs`), playlists, concurrent fragments (1–16), speed/ETA/playlist progress, pause (keep partial) / resume / stop, optional local cookies (never persisted, masked in logs), and Play URL.
+- **03 Player**: Modern `mpv` playback with private managed `mpv-config/` directory (never overwrites user's `~/.config/mpv` or `%APPDATA%\mpv`), optional `uosc` + `thumbfast` modern OSD/thumbnails (automatic fallback to built-in OSC if missing), safe `input.conf` (file-delete shortcuts disabled), and live JSON IPC control (load subtitles without restarting, adjust subtitle delay `±100ms`/`±500ms`, play/pause, fullscreen, subtitle track selector, hardware decoding toggle).
+- **04 Subtitles & Merge**:
+  - Automatic filename/metadata parsing (title, year, season, episode, release tags, Unicode/Sinhala-safe) and 64-bit OpenSubtitles moviehash computation.
+  - Multi-provider search across **OpenSubtitles.com REST API v1**, **SubDL API v1**, and **Local/Offline folders**, with confidence ranking (hash, S/E, release group, language, HI/FPS) and secure API key storage (Windows DPAPI / Linux `0600` private file).
+  - Safe subtitle download & ZIP extraction (zip-slip, zip-bomb, executable rejection, UTF-8/Sinhala/ASS preservation).
+  - **Instant MKV Merge** (`-c copy`, multi-language tracks, Default/Forced flags, preserves chapters/audio/attachments), **Instant MP4 Merge** (`-c copy -c:s mov_text`), **Hard Burn-in** (font, size, outline, position), and **Subtitle Sync** (ms offset, FPS conversion, two-point stretch, optional `ffsubsync` audio alignment).
+- **05 Tools & Plugins**: Dependency health & update manager (`yt-dlp`, `ffmpeg`, `ffprobe`, `mpv`, `deno`, `ffsubsync`), staged `uosc` & `thumbfast` installer with atomic backup/rollback and `plugin-manifest.json`, and full **Hardware & Encoder Diagnostics** table (detected GPUs, probed encoders, 8-bit/10-bit status, exact unavailability reason, refresh/re-probe button, and export JSON/text report).
+- **06 Help**: Built-in encoder/profile/subtitle/mpv/shortcut guide, `Website` (`https://isuruhub.site`), `Open README.md`, and high-contrast Dark & Light themes.
 
 ## Audit & Validation Status
-See [docs/PARITY-AUDIT.md](docs/PARITY-AUDIT.md), [docs/TEST-RESULTS.md](docs/TEST-RESULTS.md), [docs/MIGRATION.md](docs/MIGRATION.md), and [docs/VALIDATION.md](docs/VALIDATION.md) for the full parity audit, executed Linux X11 test results, and Windows/hardware manual test checklist.
+See [docs/PARITY-AUDIT.md](docs/PARITY-AUDIT.md), [docs/TEST-RESULTS.md](docs/TEST-RESULTS.md), [docs/MIGRATION.md](docs/MIGRATION.md), and [docs/VALIDATION.md](docs/VALIDATION.md) for the full parity audit, GPU probe diagnostics, executed Linux X11 test results, and Windows/hardware manual test checklist.
 

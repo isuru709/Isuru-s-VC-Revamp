@@ -9,3 +9,5 @@ foreach ($package in $packages) {
 }
 Write-Host 'Close and reopen PowerShell (refresh PATH). Run scripts/check-tools.ps1, then dotnet restore and dotnet build.'
 Write-Host 'If mpv is not on PATH, add its installation directory or put the complete portable mpv distribution in tools/.'
+Write-Host 'Optional mpv plugins (uosc, thumbfast) can be installed inside the app under 05 Tools & Plugins without admin rights.'
+Write-Host 'Optional audio subtitle sync (ffsubsync): pipx install ffsubsync'

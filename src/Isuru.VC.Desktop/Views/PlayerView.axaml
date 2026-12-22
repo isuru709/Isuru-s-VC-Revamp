@@ -1,0 +1,125 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Isuru.VC.Desktop.Views.PlayerView">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid ColumnDefinitions="1.15*,1*" ColumnSpacing="14" Margin="0,12,8,6">
+      <!-- Left: Launch + Live JSON IPC Control -->
+      <StackPanel Grid.Column="0" Spacing="12">
+        <Border Classes="card">
+          <StackPanel Spacing="11">
+            <StackPanel Spacing="2">
+              <TextBlock Classes="h2" Text="Modern mpv Player" />
+              <TextBlock Classes="muted" Text="{Binding UiEngineSummary}" />
+            </StackPanel>
+
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+              <TextBox Text="{Binding PlayerInput}" Watermark="Select a local media file or paste an HTTP/HTTPS URL" />
+              <Button Grid.Column="1" Content="Browse" Click="BrowseMedia_Click" />
+              <Button Grid.Column="2" Content="Paste" Click="PasteMedia_Click" />
+            </Grid>
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+              <Button Classes="primary" Content="Play media" Command="{Binding PlayCommand}" />
+              <Button Classes="danger" Content="Close player" Command="{Binding StopPlayerCommand}" IsEnabled="{Binding CanControlLive}" />
+              <Button Content="Search online subtitles" Command="{Binding SearchOnlineSubtitlesCommand}" />
+              <Button Content="Subtitles &amp; Merge" Command="{Binding OpenSubtitlesWorkspaceCommand}" />
+              <Button Content="Plugin settings" Command="{Binding OpenPluginSettingsCommand}" />
+            </WrapPanel>
+
+            <Border Classes="subtle">
+              <StackPanel Spacing="4">
+                <TextBlock Text="{Binding PlayerStatus}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding LiveInfoText}" Classes="muted" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Border>
+
+        <!-- Live IPC Playback & Subtitle Controls -->
+        <Border Classes="card">
+          <StackPanel Spacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Classes="h2" Text="Live IPC Session Control" />
+              <Button Grid.Column="1" Content="Refresh status" Command="{Binding RefreshLiveStatusCommand}" IsEnabled="{Binding CanControlLive}" />
+            </Grid>
+            <TextBlock Classes="muted" Text="Controls active mpv over a private local socket/pipe without restarting playback or losing position." />
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" IsEnabled="{Binding CanControlLive}">
+              <Button Content="Play / Pause" Command="{Binding TogglePauseCommand}" />
+              <Button Content="-10s" Command="{Binding SeekBackwardCommand}" />
+              <Button Content="+10s" Command="{Binding SeekForwardCommand}" />
+              <Button Content="Load external subtitle" Click="LoadExternalSubtitle_Click" />
+              <Button Content="Sub -100ms" Command="{Binding DelaySubEarlierCommand}" />
+              <Button Content="Sub +100ms" Command="{Binding DelaySubLaterCommand}" />
+              <Button Content="Reset sub delay" Command="{Binding ResetSubDelayCommand}" />
+            </WrapPanel>
+
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsEnabled="{Binding CanControlLive}">
+              <ComboBox ItemsSource="{Binding SubtitleTracks}" SelectedItem="{Binding SelectedSubtitleTrack}" HorizontalAlignment="Stretch" PlaceholderText="Active subtitle tracks in mpv">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate>
+                    <TextBlock>
+                      <Run Text="#" /><Run Text="{Binding Id}" />
+                      <Run Text=" • " /><Run Text="{Binding Language}" />
+                      <Run Text=" " /><Run Text="{Binding Title}" />
+                    </TextBlock>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <Button Grid.Column="1" Content="Select track" Command="{Binding ApplySelectedSubtitleTrackCommand}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="Auto,120,Auto" ColumnSpacing="8" IsEnabled="{Binding CanControlLive}">
+              <TextBlock Classes="label" Text="Speed:" VerticalAlignment="Center" />
+              <ComboBox Grid.Column="1" ItemsSource="{Binding SpeedPresets}" SelectedItem="{Binding PlaybackSpeed}" HorizontalAlignment="Stretch" />
+              <Button Grid.Column="2" Content="Apply speed" Command="{Binding ApplySpeedCommand}" />
+            </Grid>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <!-- Right: Managed mpv Configuration & Playback Preferences -->
+      <StackPanel Grid.Column="1" Spacing="12">
+        <Border Classes="card">
+          <StackPanel Spacing="10">
+            <TextBlock Classes="h2" Text="Playback &amp; Managed mpv Settings" />
+            <TextBlock Classes="muted" Text="Uses a private Isuru's VC mpv-config folder so your personal global mpv config is never overwritten." />
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="14" LineSpacing="6">
+              <CheckBox Content="Start fullscreen" IsChecked="{Binding Fullscreen}" />
+              <CheckBox Content="Hardware decoding (hwdec=auto-safe)" IsChecked="{Binding HardwareDecoding}" ToolTip.Tip="Uncheck if your GPU driver causes playback issues" />
+              <CheckBox Content="Resume playback position" IsChecked="{Binding ResumePosition}" />
+              <CheckBox Content="Auto-load external subtitles" IsChecked="{Binding AutoLoadExternalSubtitles}" />
+              <CheckBox Content="Use app-managed mpv config" IsChecked="{Binding UseManagedConfig}" />
+              <CheckBox Content="Enable modern uosc UI (when installed)" IsChecked="{Binding EnableUosc}" IsEnabled="{Binding UseManagedConfig}" />
+            </WrapPanel>
+
+            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+              <TextBlock Classes="label" Text="Preferred subtitle languages" />
+              <TextBlock Grid.Column="1" Classes="label" Text="Preferred audio languages" />
+              <TextBox Grid.Row="1" Text="{Binding PreferredSubtitleLanguages}" Watermark="en,eng,si,sin" />
+              <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding PreferredAudioLanguages}" Watermark="en,eng,ja,jpn" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+              <TextBlock Classes="label" Text="Sub font size" />
+              <TextBlock Grid.Column="1" Classes="label" Text="Sub vertical pos" />
+              <TextBlock Grid.Column="2" Classes="label" Text="Stream quality" />
+              <NumericUpDown Grid.Row="1" Minimum="16" Maximum="90" Value="{Binding SubtitleFontSize}" FormatString="0" />
+              <NumericUpDown Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding SubtitlePosition}" FormatString="0" />
+              <ComboBox Grid.Row="1" Grid.Column="2" ItemsSource="{Binding StreamingQualities}" SelectedItem="{Binding StreamingQuality}" HorizontalAlignment="Stretch" />
+            </Grid>
+
+            <StackPanel Spacing="4">
+              <TextBlock Classes="label" Text="Screenshot folder (optional)" />
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBox Text="{Binding ScreenshotDirectory}" Watermark="Default: Pictures / IsuruVC-Screenshots" />
+                <Button Grid.Column="1" Content="Choose" Click="ScreenshotFolder_Click" />
+              </Grid>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </Grid>
+  </ScrollViewer>
+</UserControl>

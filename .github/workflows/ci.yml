@@ -1,0 +1,43 @@
+name: Build, Test, and Package Desktop
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore solution
+        run: dotnet restore Isuru.VC.slnx
+      - name: Build Release
+        run: dotnet build Isuru.VC.slnx -c Release --no-restore
+      - name: Run unit, GPU matrix, subtitle, sync & plugin checks
+        run: dotnet run --project tests/Isuru.VC.Checks -c Release --no-build
+      - name: Install FFmpeg and mpv (Linux integration)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg mpv
+      - name: Run real FFmpeg, muxing, and mpv IPC integration checks (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet run --project tests/Isuru.VC.Checks -c Release --no-build -- --media
+      - name: Publish self-contained Linux artifact
+        if: runner.os == 'Linux'
+        run: dotnet publish src/Isuru.VC.Desktop -c Release -r linux-x64 --self-contained true -o artifacts/linux-x64
+      - name: Publish self-contained Windows artifact
+        if: runner.os == 'Windows'
+        run: dotnet publish src/Isuru.VC.Desktop -c Release -r win-x64 --self-contained true -o artifacts/win-x64
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: isuru-vc-${{ matrix.os }}
+          path: artifacts/
+          retention-days: 14

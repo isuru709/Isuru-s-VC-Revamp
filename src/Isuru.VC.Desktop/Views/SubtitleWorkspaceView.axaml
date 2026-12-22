@@ -1,0 +1,292 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Isuru.VC.Desktop.Views.SubtitleWorkspaceView">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Spacing="12" Margin="0,12,8,6">
+      <!-- Top Status / Progress Strip -->
+      <Border Classes="card">
+        <StackPanel Spacing="8">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <StackPanel Spacing="2">
+              <TextBlock Classes="h2" Text="Subtitles &amp; Instant Merge Workspace" />
+              <TextBlock Classes="muted" Text="{Binding WorkspaceStatus}" />
+            </StackPanel>
+            <Button Grid.Column="1" Classes="danger" Content="Cancel" Command="{Binding CancelWorkCommand}" IsVisible="{Binding IsBusy}" VerticalAlignment="Center" />
+          </Grid>
+          <ProgressBar Minimum="0" Maximum="100" Value="{Binding WorkProgress}" Height="8" IsVisible="{Binding IsBusy}" />
+        </StackPanel>
+      </Border>
+
+      <!-- Main 2-Column Workspace: Left = Media & Search, Right = Results & Preview -->
+      <Grid ColumnDefinitions="1*,1.25*" ColumnSpacing="14">
+        <!-- Left Column -->
+        <StackPanel Grid.Column="0" Spacing="12">
+          <!-- 1. Media Selection & Batch Queue -->
+          <Border Classes="card">
+            <StackPanel Spacing="9">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBlock Classes="h2" Text="1. Media Selection" />
+                <Button Grid.Column="1" Classes="primary" Content="+ Add videos" Click="AddVideos_Click" IsEnabled="{Binding IsIdle}" />
+              </Grid>
+
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                <Button Content="Use playing video" Command="{Binding UseCurrentlyPlayingVideoCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Import download" Command="{Binding ImportCompletedDownloadCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Remove" Command="{Binding RemoveSelectedMediaCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Clear" Command="{Binding ClearMediaQueueCommand}" IsEnabled="{Binding IsIdle}" />
+              </WrapPanel>
+
+              <ListBox x:Name="MediaQueueList"
+                       Height="120"
+                       ItemsSource="{Binding MediaQueue}"
+                       SelectedItem="{Binding SelectedMediaItem}"
+                       DragDrop.AllowDrop="True"
+                       Background="{DynamicResource SurfaceSubtleBrush}"
+                       BorderBrush="{DynamicResource CardBorderBrush}"
+                       BorderThickness="1"
+                       CornerRadius="8">
+                <ListBox.ItemTemplate>
+                  <DataTemplate>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" Margin="2,3">
+                      <CheckBox IsChecked="{Binding Approved}" ToolTip.Tip="Approve for batch merge" />
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="{Binding VideoFileName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis">
+                          <Run Text="Sub: " /><Run Text="{Binding MatchedSubtitle}" />
+                          <Run Text=" • " /><Run Text="{Binding Confidence}" />
+                        </TextBlock>
+                      </StackPanel>
+                      <TextBlock Grid.Column="2" Text="{Binding Status}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+
+              <Border Classes="subtle">
+                <TextBlock Text="{Binding MediaSummary}" Classes="muted" FontSize="12" />
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <!-- 2. Subtitle Search Options -->
+          <Border Classes="card">
+            <StackPanel Spacing="9">
+              <TextBlock Classes="h2" Text="2. Find Subtitles" />
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBox Text="{Binding SearchTitle}" Watermark="Movie or TV show title (works without a local file too)" />
+                <Button Grid.Column="1" Classes="primary" Content="Search" Command="{Binding SearchSubtitlesCommand}" IsEnabled="{Binding IsIdle}" />
+              </Grid>
+
+              <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+                <TextBlock Classes="label" Text="Primary language" />
+                <TextBlock Grid.Column="1" Classes="label" Text="Secondary language" />
+                <ComboBox Grid.Row="1" ItemsSource="{Binding AvailableLanguages}" SelectedItem="{Binding PrimaryLanguage}" HorizontalAlignment="Stretch" />
+                <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding AvailableLanguages}" SelectedItem="{Binding SecondaryLanguage}" HorizontalAlignment="Stretch" />
+              </Grid>
+
+              <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="4">
+                <CheckBox Content="Hearing-impaired only" IsChecked="{Binding HearingImpairedOnly}" />
+                <CheckBox Content="Forced only" IsChecked="{Binding ForcedOnly}" />
+                <CheckBox Content="Exact match only" IsChecked="{Binding ExactMatchOnly}" />
+              </WrapPanel>
+
+              <Expander Header="Advanced search &amp; provider credentials" HorizontalAlignment="Stretch">
+                <StackPanel Spacing="8" Margin="0,8,0,0">
+                  <Grid ColumnDefinitions="*,*,*" ColumnSpacing="8">
+                    <TextBox Text="{Binding SearchYear}" Watermark="Year" />
+                    <TextBox Grid.Column="1" Text="{Binding SearchSeason}" Watermark="Season" />
+                    <TextBox Grid.Column="2" Text="{Binding SearchEpisode}" Watermark="Episode" />
+                  </Grid>
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                    <TextBox Text="{Binding SearchImdbId}" Watermark="IMDb ID (e.g. tt1375666)" />
+                    <TextBox Grid.Column="1" Text="{Binding SearchTmdbId}" Watermark="TMDB ID" />
+                  </Grid>
+                  <TextBox Text="{Binding SearchReleaseName}" Watermark="Release name / group" />
+
+                  <TextBlock Classes="label" Text="Enabled providers (keys stored privately outside settings.json)" Margin="0,4,0,0" />
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="4">
+                    <CheckBox Content="Local files (offline)" IsChecked="{Binding EnableLocalProvider}" />
+                    <CheckBox Content="OpenSubtitles.com" IsChecked="{Binding EnableOpenSubtitles}" />
+                    <CheckBox Content="SubDL" IsChecked="{Binding EnableSubDl}" />
+                  </WrapPanel>
+                  <TextBox Text="{Binding OpenSubtitlesApiKey}" Watermark="OpenSubtitles.com Api-Key (optional)" PasswordChar="•" />
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                    <TextBox Text="{Binding OpenSubtitlesUsername}" Watermark="OpenSubtitles username (optional)" />
+                    <TextBox Grid.Column="1" Text="{Binding OpenSubtitlesPassword}" Watermark="OpenSubtitles password (optional)" PasswordChar="•" />
+                  </Grid>
+                  <TextBox Text="{Binding SubDlApiKey}" Watermark="SubDL API key (optional)" PasswordChar="•" />
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                    <Button Content="Save credentials" Command="{Binding SaveCredentialsCommand}" />
+                    <Button Content="Test API keys" Command="{Binding ValidateProvidersCommand}" IsEnabled="{Binding IsIdle}" />
+                  </WrapPanel>
+                </StackPanel>
+              </Expander>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <!-- Right Column: Search Results + Preview + Actions -->
+        <Border Grid.Column="1" Classes="card">
+          <StackPanel Spacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Classes="h2" Text="3. Matched Subtitle Results" />
+              <CheckBox Grid.Column="1" Content="Save next to video" IsChecked="{Binding SaveNextToVideo}" />
+            </Grid>
+
+            <ListBox ItemsSource="{Binding SearchResults}"
+                     SelectedItem="{Binding SelectedResult}"
+                     Height="225"
+                     Background="{DynamicResource SurfaceSubtleBrush}"
+                     BorderBrush="{DynamicResource CardBorderBrush}"
+                     BorderThickness="1"
+                     CornerRadius="8">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" Margin="2,4">
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis">
+                        <Run Text="{Binding LanguageName}" />
+                        <Run Text=" • " /><Run Text="{Binding ProviderName}" />
+                        <Run Text=" • " /><Run Text="{Binding Format}" />
+                        <Run Text=" • " /><Run Text="{Binding MatchReason}" />
+                      </TextBlock>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding ConfidenceLabel}" FontWeight="Bold" FontSize="12" HorizontalAlignment="Right" />
+                      <TextBlock Classes="muted" FontSize="11" HorizontalAlignment="Right">
+                        <Run Text="★" /><Run Text="{Binding Rating, StringFormat={}{0:0.0}}" />
+                        <Run Text=" • ↓" /><Run Text="{Binding DownloadCount}" />
+                      </TextBlock>
+                    </StackPanel>
+                  </Grid>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+              <Button Content="Preview" Command="{Binding PreviewSelectedCommand}" IsEnabled="{Binding HasSelectedResult}" />
+              <Button Content="Download" Command="{Binding DownloadSelectedCommand}" IsEnabled="{Binding HasSelectedResult}" />
+              <Button Classes="primary" Content="Download &amp; Apply to Player" Command="{Binding DownloadAndApplyToCurrentPlayerCommand}" IsEnabled="{Binding HasSelectedResult}" />
+              <Button Content="Download &amp; Play" Command="{Binding DownloadAndPlayCommand}" IsEnabled="{Binding HasSelectedResult}" />
+              <Button Classes="primary" Content="Download &amp; Merge" Command="{Binding DownloadAndMergeCommand}" IsEnabled="{Binding HasSelectedResult}" />
+              <Button Content="Open in Converter" Command="{Binding OpenInConverterCommand}" />
+              <Button Content="Copy info" Click="CopySubInfo_Click" IsEnabled="{Binding HasSelectedResult}" />
+            </WrapPanel>
+
+            <TextBlock Classes="label" Text="Subtitle preview" />
+            <TextBox Text="{Binding PreviewText}"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     Height="135"
+                     FontFamily="monospace"
+                     FontSize="12"
+                     TextWrapping="Wrap"
+                     VerticalContentAlignment="Top" />
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <!-- Bottom Row: Instant Merge Engine + Subtitle Sync Engine -->
+      <Grid ColumnDefinitions="1.15*,1*" ColumnSpacing="14">
+        <!-- 4. Instant Merge & Burn-in -->
+        <Border Grid.Column="0" Classes="card">
+          <StackPanel Spacing="9">
+            <TextBlock Classes="h2" Text="4. Instant Merge &amp; Burn-In" />
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <TextBox Text="{Binding MergeSubtitlePath}" Watermark="Subtitle file (.srt, .ass, .ssa, .vtt) to merge" />
+              <Button Grid.Column="1" Content="Browse sub" Click="BrowseMergeSub_Click" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+              <TextBlock Classes="label" Text="Merge mode" />
+              <TextBlock Grid.Column="1" Classes="label" Text="Subtitle track title" />
+              <ComboBox Grid.Row="1" ItemsSource="{Binding MuxModes}" SelectedItem="{Binding SelectedMuxMode}" HorizontalAlignment="Stretch" />
+              <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding MergeTrackTitle}" Watermark="English / Sinhala" />
+            </Grid>
+
+            <TextBlock Classes="muted" Text="{Binding MuxModeExplanation}" />
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="4">
+              <CheckBox Content="Set as Default subtitle track" IsChecked="{Binding MergeMarkDefault}" />
+              <CheckBox Content="Set as Forced subtitle track" IsChecked="{Binding MergeMarkForced}" />
+            </WrapPanel>
+
+            <Border Classes="subtle" IsVisible="{Binding IsBurnInMode}">
+              <StackPanel Spacing="6">
+                <TextBlock Classes="label" Text="Permanent Burn-In Style (Unicode &amp; Sinhala supported via system fonts)" />
+                <Grid ColumnDefinitions="*,85,85" ColumnSpacing="8">
+                  <TextBox Text="{Binding BurnInFontName}" Watermark="Font (e.g. Arial / Noto Sans Sinhala)" />
+                  <NumericUpDown Grid.Column="1" Minimum="10" Maximum="64" Value="{Binding BurnInFontSize}" FormatString="0" />
+                  <NumericUpDown Grid.Column="2" Minimum="0" Maximum="6" Value="{Binding BurnInOutline}" FormatString="0" />
+                </Grid>
+                <CheckBox Content="Opaque background box behind text" IsChecked="{Binding BurnInOpaqueBox}" />
+              </StackPanel>
+            </Border>
+
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <TextBox Text="{Binding MergeOutputFolder}" Watermark="Output folder (default: source folder / merged)" />
+              <Button Grid.Column="1" Content="Choose folder" Click="BrowseMergeOut_Click" />
+            </Grid>
+
+            <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+              <Button Classes="primary" Content="Merge selected video" Command="{Binding MergeSingleVideoCommand}" IsEnabled="{Binding IsIdle}" />
+              <Button Content="Batch merge approved" Command="{Binding MergeBatchApprovedCommand}" IsEnabled="{Binding IsIdle}" />
+            </WrapPanel>
+          </StackPanel>
+        </Border>
+
+        <!-- 5. Subtitle Synchronization -->
+        <Border Grid.Column="1" Classes="card">
+          <StackPanel Spacing="9">
+            <TextBlock Classes="h2" Text="5. Subtitle Synchronization" />
+            <TextBlock Classes="muted" Text="Adjust timing without modifying the original subtitle file. Prevents negative or reversed intervals." />
+
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <TextBox Text="{Binding SyncSubtitlePath}" Watermark="Choose subtitle to synchronize" />
+              <Button Grid.Column="1" Content="Browse" Click="BrowseSyncSub_Click" />
+            </Grid>
+
+            <Grid ColumnDefinitions="Auto,120,Auto,Auto" ColumnSpacing="8">
+              <TextBlock Classes="label" Text="Offset (ms):" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Column="1" Minimum="-600000" Maximum="600000" Increment="100" Value="{Binding SyncOffsetMs}" FormatString="0" />
+              <Button Grid.Column="2" Content="Save offset" Command="{Binding ApplySyncOffsetCommand}" />
+              <Button Grid.Column="3" Content="Apply live to mpv" Command="{Binding ApplyDelayToLiveMpvCommand}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <ComboBox ItemsSource="{Binding FpsSyncPresets}" SelectedItem="{Binding SelectedFpsPreset}" HorizontalAlignment="Stretch" />
+              <Button Grid.Column="1" Content="Convert FPS" Command="{Binding ApplyFpsSyncCommand}" />
+            </Grid>
+
+            <Expander Header="Two-point sync &amp; optional audio auto-sync (ffsubsync)" HorizontalAlignment="Stretch">
+              <StackPanel Spacing="8" Margin="0,8,0,0">
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                  <TextBox Text="{Binding TwoPointOrig1}" Watermark="Orig point 1 (hh:mm:ss)" />
+                  <TextBox Grid.Column="1" Text="{Binding TwoPointTarget1}" Watermark="Target point 1 (hh:mm:ss)" />
+                </Grid>
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                  <TextBox Text="{Binding TwoPointOrig2}" Watermark="Orig point 2 (hh:mm:ss)" />
+                  <TextBox Grid.Column="1" Text="{Binding TwoPointTarget2}" Watermark="Target point 2 (hh:mm:ss)" />
+                </Grid>
+                <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+                  <Button Content="Apply two-point sync" Command="{Binding ApplyTwoPointSyncCommand}" />
+                  <Button Content="Optional audio auto-sync (ffsubsync)" Command="{Binding AutoSyncAudioCommand}" IsEnabled="{Binding IsAutoSyncAvailable}" ToolTip.Tip="Requires optional ffsubsync installation" />
+                </WrapPanel>
+              </StackPanel>
+            </Expander>
+
+            <TextBox Text="{Binding SyncPreviewText}"
+                     Watermark="Synchronized subtitle preview appears here"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     Height="85"
+                     FontFamily="monospace"
+                     FontSize="11.5"
+                     VerticalContentAlignment="Top" />
+          </StackPanel>
+        </Border>
+      </Grid>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>
