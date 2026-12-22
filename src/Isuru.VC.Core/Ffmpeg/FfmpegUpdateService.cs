@@ -53,10 +53,10 @@ public sealed class FfmpegRollbackService
         manifest.PreferSystemFfmpeg = false;
         manifest.UpdateMode = manifest.UpdateMode == FfmpegUpdateMode.CustomPrivateImport ? FfmpegUpdateMode.SmartCompatible : manifest.UpdateMode;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "Rollback", prev.BuildId, prev.ShortVersion, prev.InstallSource, true, $"Restored previous managed FFmpeg build {prev.BuildId}."));
-        manifest.Save(installService.AppDataDir);
+        var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, verified with { BuildId = prev.BuildId }, token);
+        if (activationError != null)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, null, null);
 
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Restored FFmpeg {prev.ShortVersion}.");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Restored previous working FFmpeg build ({prev.ShortVersion}).", active, null, null);
     }
@@ -193,16 +193,9 @@ public sealed class FfmpegRollbackService
         manifest.PreferSystemFfmpeg = true;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SwitchToSystem", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
             $"Switched active FFmpeg to verified system pair ({sys.FfmpegPath}). Private installations preserved."));
-        manifest.Save(installService.AppDataDir);
-
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-        if (!VerifyPostActivationMatch(active, sys))
-        {
-            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
-                $"Post-activation check failed: active FFmpeg resolved to '{active?.FfmpegPath ?? "none"}' instead of requested system FFmpeg '{sys.FfmpegPath}'.",
-                active, null, null);
-        }
+        var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, sys, token);
+        if (activationError != null)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, null, null);
 
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to System ({sys.ShortVersion}).");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to verified system FFmpeg {sys.ShortVersion} ({sys.FfmpegPath}).", active, null, null);
@@ -236,16 +229,9 @@ public sealed class FfmpegRollbackService
         manifest.ActiveBuildId = priv.BuildId;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SwitchToPrivate", priv.BuildId, priv.ShortVersion, priv.InstallSource, true,
             $"Switched active FFmpeg to private build {priv.ShortVersion} ({priv.BuildId})."));
-        manifest.Save(installService.AppDataDir);
-
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-        if (!VerifyPostActivationMatch(active, priv))
-        {
-            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
-                $"Post-activation check failed: active FFmpeg resolved to '{active?.BuildId ?? "none"}' instead of requested '{priv.BuildId}'.",
-                active, null, null);
-        }
+        var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, priv, token);
+        if (activationError != null)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, null, null);
 
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to Private ({priv.ShortVersion}).");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to private FFmpeg {priv.ShortVersion} ({priv.BuildId}).", active, null, null);
@@ -307,17 +293,9 @@ public sealed class FfmpegRollbackService
             manifest.PreferSystemFfmpeg = false;
             manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "ActivateById", managed.BuildId, verified.ShortVersion, managed.InstallSource, true,
                 $"Activated exact FFmpeg build '{managed.BuildId}' ({verified.ShortVersion})."));
-            manifest.Save(installService.AppDataDir);
-
-            installService.InvalidateCache();
-            var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-            var expected = verified with { BuildId = managed.BuildId };
-            if (!VerifyPostActivationMatch(active, expected))
-            {
-                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
-                    $"Post-activation verification failed for '{managed.BuildId}': resolved '{active?.BuildId ?? "none"}' ({active?.FfmpegPath ?? "none"}).",
-                    active, null, null);
-            }
+            var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, verified with { BuildId = managed.BuildId }, token);
+            if (activationError != null)
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, null, null);
 
             onStage?.Invoke(FfmpegOperationStage.Completed, $"Activated FFmpeg {verified.ShortVersion} ({managed.BuildId}).");
             return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
@@ -338,15 +316,9 @@ public sealed class FfmpegRollbackService
             manifest.PreferSystemFfmpeg = true;
             manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "ActivateById", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
                 $"Activated system FFmpeg '{sys.BuildId}' ({sys.FfmpegPath})."));
-            manifest.Save(installService.AppDataDir);
-
-            installService.InvalidateCache();
-            var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-            if (!VerifyPostActivationMatch(active, sys))
-            {
-                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
-                    $"Post-activation verification failed for system FFmpeg '{sys.BuildId}'.", active, null, null);
-            }
+            var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, sys, token);
+            if (activationError != null)
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, null, null);
 
             onStage?.Invoke(FfmpegOperationStage.Completed, $"Activated System FFmpeg {sys.ShortVersion} ({sys.BuildId}).");
             return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
@@ -358,6 +330,38 @@ public sealed class FfmpegRollbackService
             installService.GetCachedActive(), null, null);
     }
 
+    // Fix Pack 03: commit an existing installation selection only if the actual pair matches.
+    private async Task<(FfmpegInstallation? Active, string? Error)> CommitVerifiedSelectionAsync(
+        FfmpegInstallationManifest nextManifest, FfmpegInstallation expected, CancellationToken token)
+    {
+        var original = installService.LoadManifest();
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            nextManifest.Save(installService.AppDataDir);
+            installService.InvalidateCache();
+            var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+            if (!VerifyPostActivationMatch(active, expected))
+                throw new InvalidOperationException("The active FFmpeg pair did not match the requested installation.");
+            token.ThrowIfCancellationRequested();
+            return (active, null);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                original.Save(installService.AppDataDir);
+                installService.InvalidateCache();
+                var restored = await installService.ResolveActiveAsync(forceRefresh: true, CancellationToken.None);
+                return (restored, "Activation failed; previous selection restored: " + ex.Message);
+            }
+            catch (Exception restoreError)
+            {
+                return (installService.GetCachedActive(), "Activation failed and previous selection could not be restored: " + restoreError.Message);
+            }
+        }
+    }
+
     private static bool VerifyPostActivationMatch(FfmpegInstallation? actual, FfmpegInstallation expected)
     {
         if (actual is not { IsValidPair: true }) return false;
@@ -366,6 +370,8 @@ public sealed class FfmpegRollbackService
         if (!string.Equals(Path.GetFullPath(actual.FfprobePath), Path.GetFullPath(expected.FfprobePath), StringComparison.OrdinalIgnoreCase)) return false;
         if (!string.IsNullOrWhiteSpace(expected.FfmpegSha256) &&
             !string.Equals(actual.FfmpegSha256, expected.FfmpegSha256, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrWhiteSpace(expected.FfprobeSha256) &&
+            !string.Equals(actual.FfprobeSha256, expected.FfprobeSha256, StringComparison.OrdinalIgnoreCase)) return false;
         return true;
     }
 

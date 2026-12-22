@@ -39,12 +39,7 @@ tools/
 !tests/**/*.srt
 
 
-# Local patch installers and backups
-.isuru-vc-fix-backups/
-fix.js
-fix-pack-*.js
-
-# Fix Pack 02: local patch files
+# Fix Pack 03: local patch installers and backups
 .isuru-vc-fix-backups/
 fix.js
 fix-pack-*.js

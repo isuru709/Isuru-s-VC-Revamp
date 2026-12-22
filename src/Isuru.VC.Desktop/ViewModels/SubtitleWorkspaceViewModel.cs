@@ -229,7 +229,7 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedMediaItemChanged(BatchSubtitleItem? value)
     {
-        // Results and metadata belong to a specific video, never the next queue item.
+        // Fix Pack 03: results and metadata belong to a specific video, never the next queue item.
         inspectionGeneration++;
         CurrentInspection = null;
         ExistingSubtitles.Clear();
@@ -238,6 +238,7 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         SearchTitle = SearchYear = SearchSeason = SearchEpisode = SearchReleaseName = MovieHash = "";
         SearchImdbId = SearchTmdbId = "";
         MergeSubtitlePath = SyncSubtitlePath = value?.MatchedSubtitlePath ?? "";
+        MergeTrackTitle = SubtitleLanguage.FindByCode(value?.Language ?? PrimaryLanguage.Code2).Name;
         LastDownloadedSubtitlePath = "";
         inspectionTask = value != null ? InspectVideoAsync(value.VideoPath) : Task.CompletedTask;
     }
@@ -320,8 +321,9 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         }
         else
         {
+            SelectedMediaItem = null;
             SearchTitle = Path.GetFileNameWithoutExtension(active);
-            WorkspaceStatus = "Loaded title from active stream URL for manual search.";
+            await SearchViaMpv();
         }
     }
 
@@ -493,13 +495,16 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             foreach (var item in outcome.Results) SearchResults.Add(item);
             SelectedResult = SearchResults.FirstOrDefault();
 
-            if (SelectedMediaItem != null && SelectedResult != null)
+            // A search result is not a downloaded subtitle. Preserve metadata and approval
+            // of any existing attached file until the user downloads a replacement.
+            if (searchMedia != null && SelectedResult != null &&
+                (string.IsNullOrWhiteSpace(searchMedia.MatchedSubtitlePath) || !File.Exists(searchMedia.MatchedSubtitlePath)))
             {
-                SelectedMediaItem.MatchedSubtitle = SelectedResult.Name;
-                SelectedMediaItem.Language = SelectedResult.LanguageCode;
-                SelectedMediaItem.Confidence = SelectedResult.ConfidenceLabel;
-                // Only auto-mark Approved for Exact or High confidence; never auto-approve Low confidence!
-                SelectedMediaItem.Approved = SelectedResult.Confidence is MatchConfidence.Exact or MatchConfidence.High;
+                searchMedia.MatchedSubtitlePath = null;
+                searchMedia.MatchedSubtitle = SelectedResult.Name;
+                searchMedia.Language = SelectedResult.LanguageCode;
+                searchMedia.Confidence = SelectedResult.ConfidenceLabel;
+                searchMedia.Approved = false;
             }
 
             var warnSuffix = outcome.ProviderWarnings.Count > 0
@@ -574,6 +579,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
+            var selectedAtStart = SelectedMediaItem;
+            var generationAtStart = inspectionGeneration;
             var player = getPlayer();
             if (!player.Controller.IsRunning) throw new InvalidOperationException("Start mpv and select a downloaded external subtitle first.");
             var active = await player.Controller.GetCurrentMediaPathAsync();
@@ -594,14 +601,16 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             var current = await player.Controller.GetCurrentMediaPathAsync();
             if (!string.Equals(current, active, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 throw new InvalidOperationException("Playback changed while importing. Select the subtitle again.");
+            if (generationAtStart != inspectionGeneration || !ReferenceEquals(selectedAtStart, SelectedMediaItem))
+                throw new InvalidOperationException("Selected video changed while importing. Select the subtitle again.");
+            if (new FileInfo(full).Length > 15 * 1024 * 1024)
+                throw new InvalidOperationException("Imported subtitle exceeds the 15 MB safety limit.");
             if (SelectedMediaItem == null && !string.IsNullOrWhiteSpace(active) && File.Exists(active)) AddVideos([active]);
             var destination = Path.GetFullPath(ResolveSubtitleDestinationFolder());
             Directory.CreateDirectory(destination);
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (!string.Equals(Path.GetDirectoryName(full), destination, comparison))
             {
-                if (new FileInfo(full).Length > 15 * 1024 * 1024)
-                    throw new InvalidOperationException("Imported subtitle exceeds the 15 MB safety limit.");
                 var retained = Path.Combine(destination, Path.GetFileName(full));
                 var stem = Path.GetFileNameWithoutExtension(full);
                 var ext = Path.GetExtension(full);
@@ -613,12 +622,14 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             LastDownloadedSubtitlePath = full;
             MergeSubtitlePath = full;
             SyncSubtitlePath = full;
-            if (!string.IsNullOrWhiteSpace(track!.Language)) MergeTrackTitle = SubtitleLanguage.FindByCode(track.Language).Name;
+            var importedLanguage = string.IsNullOrWhiteSpace(track!.Language) ? PrimaryLanguage : SubtitleLanguage.FindByCode(track.Language);
+            MergeTrackTitle = importedLanguage.Name;
             if (SelectedMediaItem != null)
             {
                 SelectedMediaItem.MatchedSubtitlePath = full;
                 SelectedMediaItem.MatchedSubtitle = Path.GetFileName(full);
-                SelectedMediaItem.Language = string.IsNullOrWhiteSpace(track.Language) ? PrimaryLanguage.Code2 : SubtitleLanguage.FindByCode(track.Language).Code2;
+                SelectedMediaItem.Language = importedLanguage.Code2;
+                SelectedMediaItem.Confidence = "Imported from mpv";
                 // Require explicit batch approval; imported tracks are available for manual single-file merge.
                 SelectedMediaItem.Approved = false;
             }
@@ -642,12 +653,14 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         LastDownloadedSubtitlePath = saved;
         MergeSubtitlePath = saved;
         SyncSubtitlePath = saved;
-        MergeTrackTitle = SelectedResult.LanguageName.Split('(')[0].Trim();
-        if (SelectedMediaItem != null)
+        MergeTrackTitle = result.LanguageName.Split('(')[0].Trim();
+        if (media != null)
         {
-            SelectedMediaItem.MatchedSubtitlePath = saved;
-            SelectedMediaItem.MatchedSubtitle = Path.GetFileName(saved);
-            SelectedMediaItem.Approved = true;
+            media.MatchedSubtitlePath = saved;
+            media.MatchedSubtitle = Path.GetFileName(saved);
+            media.Language = result.LanguageCode;
+            media.Confidence = result.ConfidenceLabel;
+            media.Approved = result.Confidence is MatchConfidence.Exact or MatchConfidence.High;
         }
         return saved;
     }
@@ -807,7 +820,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
     public async Task MergeSingleVideo()
     {
         if (IsBusy) return;
-        if (SelectedMediaItem == null || !File.Exists(SelectedMediaItem.VideoPath))
+        var media = SelectedMediaItem;
+        if (media == null || !File.Exists(media.VideoPath))
         {
             WorkspaceStatus = "Select a local video file to merge.";
             return;
@@ -827,14 +841,14 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         try
         {
             var outFolder = string.IsNullOrWhiteSpace(MergeOutputFolder)
-                ? Path.Combine(Path.GetDirectoryName(SelectedMediaItem.VideoPath) ?? Environment.CurrentDirectory, "merged")
+                ? Path.Combine(Path.GetDirectoryName(media.VideoPath) ?? Environment.CurrentDirectory, "merged")
                 : Path.GetFullPath(MergeOutputFolder);
 
-            var matchedPath = SelectedMediaItem.MatchedSubtitlePath;
+            var matchedPath = media.MatchedSubtitlePath;
             var lang3 = !string.IsNullOrWhiteSpace(matchedPath) &&
                 string.Equals(Path.GetFullPath(matchedPath), Path.GetFullPath(MergeSubtitlePath),
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-                ? SubtitleLanguage.FindByCode(SelectedMediaItem.Language).Code3 : PrimaryLanguage.Code3;
+                ? SubtitleLanguage.FindByCode(media.Language).Code3 : PrimaryLanguage.Code3;
             var track = new ExternalSubtitleTrack(MergeSubtitlePath, lang3, MergeTrackTitle, MergeMarkDefault, MergeMarkForced);
 
             ConversionOptions? burnOpts = null;
@@ -845,23 +859,23 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
                 burnOpts = baseOpts with { Subtitle = MergeSubtitlePath, SubtitleStyle = style };
             }
 
-            SelectedMediaItem.Status = "Merging…";
-            WorkspaceStatus = $"Running {SelectedMuxMode} on {SelectedMediaItem.VideoFileName}…";
+            media.Status = "Merging…";
+            WorkspaceStatus = $"Running {SelectedMuxMode} on {media.VideoFileName}…";
 
-            var req = new SubtitleMuxRequest(SelectedMediaItem.VideoPath, outFolder, SelectedMuxMode, [track], BurnInOptions: burnOpts);
+            var req = new SubtitleMuxRequest(media.VideoPath, outFolder, SelectedMuxMode, [track], BurnInOptions: burnOpts);
             var res = await muxService.MuxAsync(
                 req,
                 p => Dispatcher.UIThread.Post(() =>
                 {
                     WorkProgress = p;
-                    SelectedMediaItem.Progress = p;
+                    media.Progress = p;
                 }),
                 l => Dispatcher.UIThread.Post(() => log(l)),
                 token);
 
-            SelectedMediaItem.Status = "Done";
-            SelectedMediaItem.Progress = 100;
-            SelectedMediaItem.OutputFileName = Path.GetFileName(res.OutputPath);
+            media.Status = "Done";
+            media.Progress = 100;
+            media.OutputFileName = Path.GetFileName(res.OutputPath);
 
             var warnMsg = res.Warnings.Count > 0 ? " • Warnings: " + string.Join("; ", res.Warnings) : "";
             WorkspaceStatus = $"Merged successfully: {res.OutputPath} ({res.VideoStreamCount}V/{res.AudioStreamCount}A/{res.SubtitleStreamCount}S){warnMsg}";
@@ -870,12 +884,12 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException)
         {
-            SelectedMediaItem.Status = "Cancelled";
+            media.Status = "Cancelled";
             WorkspaceStatus = "Merge cancelled. Original video untouched and partial file removed.";
         }
         catch (Exception ex)
         {
-            SelectedMediaItem.Status = "Failed";
+            media.Status = "Failed";
             WorkspaceStatus = "Merge failed: " + ex.Message;
             setStatus(WorkspaceStatus);
             log(WorkspaceStatus);
