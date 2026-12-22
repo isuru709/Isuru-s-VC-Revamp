@@ -695,6 +695,12 @@ public sealed class FfmpegUpdateService
     {
         using var lease = opLock.AcquireUpdateLease($"FFmpeg update ({candidate.BuildId})");
 
+        if (!testOnly && ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.SystemPreferred &&
+            await installService.ResolveSystemPairAsync(token) is { IsValidPair: true })
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "System Preferred is active. Switch to Hybrid Automatic or Private Only to activate a private build. Testing is still available.",
+                installService.GetCachedActive(), null, null);
+
         if (candidate.IsPackageManaged || string.IsNullOrWhiteSpace(candidate.DownloadUrl))
         {
             return new FfmpegUpdateResult(
@@ -810,6 +816,7 @@ public sealed class FfmpegUpdateService
                 IsCustom = false
             };
 
+            var originalManifest = installService.LoadManifest();
             var manifest = installService.LoadManifest();
             if (!string.IsNullOrWhiteSpace(manifest.ActiveBuildId) && manifest.ActiveBuildId != uniqueBuildId)
                 manifest.PreviousBuildId = manifest.ActiveBuildId;
@@ -817,24 +824,31 @@ public sealed class FfmpegUpdateService
             manifest.ManagedInstallations.RemoveAll(m => m.BuildId == uniqueBuildId);
             manifest.ManagedInstallations.Add(finalInst);
 
-            // Keep active + previous + at most 1 extra managed build to avoid unbounded disk growth
-            while (manifest.ManagedInstallations.Count > 3)
-            {
-                var oldest = manifest.ManagedInstallations
-                    .FirstOrDefault(m => !m.IsCustom && m.BuildId != uniqueBuildId && m.BuildId != manifest.PreviousBuildId);
-                if (oldest == null) break;
-                manifest.ManagedInstallations.Remove(oldest);
-                try { if (Directory.Exists(oldest.DirectoryPath)) Directory.Delete(oldest.DirectoryPath, true); } catch { }
-            }
+            // Preserve existing installations until an explicit cleanup operation is available.
+            // Never delete a rollback target while activating a candidate.
 
             manifest.ActiveBuildId = uniqueBuildId;
             manifest.PreferSystemFfmpeg = false;
             manifest.LastCheckedAt = DateTimeOffset.UtcNow;
             manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "Activate", uniqueBuildId, finalInst.ShortVersion, candidate.Provider, true, comparison.Summary));
-            manifest.Save(installService.AppDataDir);
-
-            installService.InvalidateCache();
-            var resolved = await installService.ResolveActiveAsync(forceRefresh: true, token);
+            FfmpegInstallation? resolved;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                manifest.Save(installService.AppDataDir);
+                installService.InvalidateCache();
+                resolved = await installService.ResolveActiveAsync(forceRefresh: true, token);
+                if (resolved is not { IsValidPair: true } || resolved.BuildId != finalInst.BuildId ||
+                    !string.Equals(resolved.IdentityFingerprint, finalInst.IdentityFingerprint, StringComparison.Ordinal))
+                    throw new InvalidOperationException("Resolved FFmpeg does not match the selected installation.");
+            }
+            catch
+            {
+                originalManifest.Save(installService.AppDataDir);
+                installService.InvalidateCache();
+                await installService.ResolveActiveAsync(forceRefresh: true, CancellationToken.None);
+                throw;
+            }
             onStage?.Invoke(FfmpegOperationStage.Completed, $"Activated FFmpeg {finalInst.ShortVersion}.");
             return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Activated verified FFmpeg {finalInst.ShortVersion}. {comparison.Summary}", resolved, validation, comparison);
         }

@@ -43,6 +43,7 @@
                        Height="120"
                        ItemsSource="{Binding MediaQueue}"
                        SelectedItem="{Binding SelectedMediaItem}"
+                       IsEnabled="{Binding IsIdle}"
                        DragDrop.AllowDrop="True"
                        Background="{DynamicResource SurfaceSubtleBrush}"
                        BorderBrush="{DynamicResource CardBorderBrush}"
@@ -160,6 +161,7 @@
 
             <ListBox ItemsSource="{Binding SearchResults}"
                      SelectedItem="{Binding SelectedResult}"
+                     IsEnabled="{Binding IsIdle}"
                      Height="225"
                      Background="{DynamicResource SurfaceSubtleBrush}"
                      BorderBrush="{DynamicResource CardBorderBrush}"

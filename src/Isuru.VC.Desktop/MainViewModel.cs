@@ -297,7 +297,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
+                Subtitles.SelectedMediaItem = null;
                 Subtitles.SearchTitle = Path.GetFileNameWithoutExtension(video);
+                _ = Subtitles.SearchViaMpv();
             }
         };
         Player.RequestOpenSubtitlesWorkspace += () => SelectedTabIndex = 3;

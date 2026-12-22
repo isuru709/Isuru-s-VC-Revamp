@@ -43,6 +43,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
     private readonly Action<string> setStatus;
     private readonly Action saveSettings;
     private CancellationTokenSource? workCts;
+    private long inspectionGeneration;
+    private Task inspectionTask = Task.CompletedTask;
 
     public ObservableCollection<BatchSubtitleItem> MediaQueue { get; } = [];
     public ObservableCollection<SubtitleCandidate> SearchResults { get; } = [];
@@ -227,8 +229,17 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedMediaItemChanged(BatchSubtitleItem? value)
     {
-        if (value != null)
-            _ = InspectVideoAsync(value.VideoPath);
+        // Results and metadata belong to a specific video, never the next queue item.
+        inspectionGeneration++;
+        CurrentInspection = null;
+        ExistingSubtitles.Clear();
+        SearchResults.Clear();
+        SelectedResult = null;
+        SearchTitle = SearchYear = SearchSeason = SearchEpisode = SearchReleaseName = MovieHash = "";
+        SearchImdbId = SearchTmdbId = "";
+        MergeSubtitlePath = SyncSubtitlePath = value?.MatchedSubtitlePath ?? "";
+        LastDownloadedSubtitlePath = "";
+        inspectionTask = value != null ? InspectVideoAsync(value.VideoPath) : Task.CompletedTask;
     }
 
     public async Task RefreshProviderStatusesAsync()
@@ -260,10 +271,12 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 
     public async Task InspectVideoAsync(string videoPath)
     {
+        var generation = ++inspectionGeneration;
         try
         {
             WorkspaceStatus = $"Inspecting {Path.GetFileName(videoPath)} with FFprobe…";
             var info = await Task.Run(() => MediaMetadataService.InspectAsync(videoPath));
+            if (generation != inspectionGeneration) return;
             CurrentInspection = info;
             SearchTitle = info.Parsed.Title;
             SearchYear = info.Parsed.Year?.ToString(CultureInfo.InvariantCulture) ?? "";
@@ -279,10 +292,11 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             var fps = info.FrameRate.HasValue ? $"{info.FrameRate:0.###} fps" : "unknown fps";
             var dur = TimeSpan.FromSeconds(Math.Max(0, info.DurationSeconds)).ToString(@"hh\:mm\:ss");
             MediaSummary = $"{info.FileName} • {res} • {fps} • {dur} • {info.AudioStreams.Count} audio / {info.SubtitleStreams.Count} embedded sub(s) • Hash: {(string.IsNullOrEmpty(info.MovieHash) ? "N/A" : info.MovieHash)}";
-            WorkspaceStatus = "Media inspected. Ready to search subtitles or merge.";
+            if (!IsBusy) WorkspaceStatus = "Media inspected. Ready to search subtitles or merge.";
         }
         catch (Exception ex)
         {
+            if (generation != inspectionGeneration) return;
             MediaSummary = "Inspection failed: " + ex.Message;
             WorkspaceStatus = MediaSummary;
             log(MediaSummary);
@@ -393,6 +407,13 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             SelectedMediaItem != null &&
             File.Exists(SelectedMediaItem.VideoPath);
 
+        if (!openSubtitlesReady && !subDlReady && !localReady &&
+            SelectedMediaItem is { } localMedia && File.Exists(localMedia.VideoPath))
+        {
+            await SearchViaMpv();
+            return;
+        }
+
         if (!openSubtitlesReady &&
             !subDlReady &&
             !localReady)
@@ -423,12 +444,17 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
         IsBusy = true;
         WorkProgress = 0;
         WorkspaceStatus = "Searching subtitle providers...";
+        var searchMedia = SelectedMediaItem;
+        bool openMpvAfterSearch = false;
         try { workCts?.Cancel(); workCts?.Dispose(); } catch { }
         workCts = new CancellationTokenSource();
         var token = workCts.Token;
 
         try
         {
+            await inspectionTask.WaitAsync(token);
+            if (!ReferenceEquals(searchMedia, SelectedMediaItem))
+                throw new OperationCanceledException("Selected media changed.");
             SyncProviderFlags();
             openSubtitles.IsEnabled = openSubtitlesReady;
             subDl.IsEnabled = subDlReady;
@@ -459,6 +485,9 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 
             WorkspaceStatus = "Searching enabled subtitle providers…";
             var outcome = await searchService.SearchAsync(query, CurrentInspection, token);
+            token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(searchMedia, SelectedMediaItem))
+                throw new OperationCanceledException("Selected media changed.");
 
             SearchResults.Clear();
             foreach (var item in outcome.Results) SearchResults.Add(item);
@@ -476,6 +505,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             var warnSuffix = outcome.ProviderWarnings.Count > 0
                 ? "  •  Notes: " + string.Join("; ", outcome.ProviderWarnings)
                 : "";
+            openMpvAfterSearch = SearchResults.Count == 0 && !openSubtitlesReady && !subDlReady &&
+                searchMedia != null && File.Exists(searchMedia.VideoPath);
             WorkspaceStatus = $"Found {SearchResults.Count} subtitle result(s).{warnSuffix}" +
                 (!openSubtitlesReady && !subDlReady ? " For online results without a key, click Search in mpv (no API key)." : "");
             setStatus(WorkspaceStatus);
@@ -492,11 +523,13 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             log(WorkspaceStatus);
         }
         finally { IsBusy = false; }
+        if (openMpvAfterSearch && ReferenceEquals(searchMedia, SelectedMediaItem) && !token.IsCancellationRequested)
+            await SearchViaMpv();
     }
 
     // No personal API key needed: delegate search to the installed uosc client.
     [RelayCommand]
-    private async Task SearchViaMpv()
+    public async Task SearchViaMpv()
     {
         if (IsBusy) return;
         IsBusy = true;
@@ -524,6 +557,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
                     !string.Equals(Path.GetFullPath(selectedVideo), Path.GetFullPath(active), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                     throw new InvalidOperationException("mpv is playing another video. Stop it or select the currently playing video first.");
             }
+            if (!await player.Controller.WaitForIpcReadyAsync(TimeSpan.FromSeconds(4)))
+                throw new InvalidOperationException("mpv IPC is not ready. Try again after playback starts.");
             var result = await player.Controller.SendCommandAsync(["script-binding", "uosc/download-subtitles"]);
             if (!result.Success) throw new InvalidOperationException(result.Error);
             WorkspaceStatus = "Opened uosc subtitle search in mpv. Select and download a subtitle there, then click Import selected mpv subtitle. If the menu did not appear, restart mpv after enabling uosc or press Alt+S inside mpv.";
@@ -555,7 +590,26 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             if (!new[] { ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sbv" }.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException("The selected file is not a supported text subtitle.");
             var full = Path.GetFullPath(file);
+            // Retain a stable copy outside any temporary directory managed by mpv/uosc.
+            var current = await player.Controller.GetCurrentMediaPathAsync();
+            if (!string.Equals(current, active, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new InvalidOperationException("Playback changed while importing. Select the subtitle again.");
             if (SelectedMediaItem == null && !string.IsNullOrWhiteSpace(active) && File.Exists(active)) AddVideos([active]);
+            var destination = Path.GetFullPath(ResolveSubtitleDestinationFolder());
+            Directory.CreateDirectory(destination);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!string.Equals(Path.GetDirectoryName(full), destination, comparison))
+            {
+                if (new FileInfo(full).Length > 15 * 1024 * 1024)
+                    throw new InvalidOperationException("Imported subtitle exceeds the 15 MB safety limit.");
+                var retained = Path.Combine(destination, Path.GetFileName(full));
+                var stem = Path.GetFileNameWithoutExtension(full);
+                var ext = Path.GetExtension(full);
+                for (int i = 2; File.Exists(retained); i++)
+                    retained = Path.Combine(destination, $"{stem}-{i}{ext}");
+                File.Copy(full, retained, overwrite: false);
+                full = retained;
+            }
             LastDownloadedSubtitlePath = full;
             MergeSubtitlePath = full;
             SyncSubtitlePath = full;
@@ -576,14 +630,15 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 
     private async Task<string> DownloadSelectedCoreAsync(CancellationToken token)
     {
-        if (SelectedResult == null)
-            throw new InvalidOperationException("Select a subtitle result first.");
-
-        var provider = searchService.GetProvider(SelectedResult.ProviderId)
-            ?? throw new InvalidOperationException($"Provider '{SelectedResult.ProviderId}' not found.");
+        var result = SelectedResult ?? throw new InvalidOperationException("Select a subtitle result first.");
+        var media = SelectedMediaItem;
+        var provider = searchService.GetProvider(result.ProviderId)
+            ?? throw new InvalidOperationException($"Provider '{result.ProviderId}' not found.");
 
         var folder = ResolveSubtitleDestinationFolder();
-        var saved = await downloadService.DownloadAndSaveAsync(provider, SelectedResult, folder, SelectedMediaItem?.VideoPath, overwriteExisting: false, token);
+        var saved = await downloadService.DownloadAndSaveAsync(provider, result, folder, media?.VideoPath, overwriteExisting: false, token);
+        if (!ReferenceEquals(media, SelectedMediaItem) || !ReferenceEquals(result, SelectedResult))
+            throw new InvalidOperationException($"Subtitle saved to {saved}, but selection changed; it was not attached to a different video.");
         LastDownloadedSubtitlePath = saved;
         MergeSubtitlePath = saved;
         SyncSubtitlePath = saved;
@@ -775,7 +830,11 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
                 ? Path.Combine(Path.GetDirectoryName(SelectedMediaItem.VideoPath) ?? Environment.CurrentDirectory, "merged")
                 : Path.GetFullPath(MergeOutputFolder);
 
-            var lang3 = PrimaryLanguage.Code3;
+            var matchedPath = SelectedMediaItem.MatchedSubtitlePath;
+            var lang3 = !string.IsNullOrWhiteSpace(matchedPath) &&
+                string.Equals(Path.GetFullPath(matchedPath), Path.GetFullPath(MergeSubtitlePath),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                ? SubtitleLanguage.FindByCode(SelectedMediaItem.Language).Code3 : PrimaryLanguage.Code3;
             var track = new ExternalSubtitleTrack(MergeSubtitlePath, lang3, MergeTrackTitle, MergeMarkDefault, MergeMarkForced);
 
             ConversionOptions? burnOpts = null;

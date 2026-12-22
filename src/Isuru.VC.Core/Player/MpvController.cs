@@ -316,9 +316,11 @@ public sealed class MpvController : IDisposable
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
         cts.CancelAfter(effectiveTimeout);
 
-        await ipcGate.WaitAsync(cts.Token);
+        bool acquired = false;
         try
         {
+            await ipcGate.WaitAsync(cts.Token);
+            acquired = true;
             var reqId = Interlocked.Increment(ref requestIdCounter);
             var payload = JsonSerializer.Serialize(new { command, request_id = reqId }) + "\n";
             var payloadBytes = Encoding.UTF8.GetBytes(payload);
@@ -351,7 +353,7 @@ public sealed class MpvController : IDisposable
         }
         finally
         {
-            ipcGate.Release();
+            if (acquired) ipcGate.Release();
         }
     }
 
