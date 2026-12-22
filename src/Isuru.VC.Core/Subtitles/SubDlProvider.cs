@@ -74,7 +74,7 @@ public sealed class SubDlProvider : ISubtitleProvider
 
     public async Task<(byte[] Content, string FileName)> DownloadAsync(SubtitleCandidate candidate, CancellationToken token = default)
     {
-        var apiKey = getApiKey()?.Trim();
+        // Anonymous downloads do not require forwarding the search API key.
         var rawUrl = candidate.DownloadTokenOrUrl?.Trim();
         if (string.IsNullOrWhiteSpace(rawUrl))
             throw new InvalidOperationException("SubDL result has no download URL.");
@@ -83,18 +83,32 @@ public sealed class SubDlProvider : ISubtitleProvider
             ? rawUrl
             : DownloadBase + (rawUrl.StartsWith('/') ? rawUrl : "/" + rawUrl);
 
-        if (!Tools.IsWebUrl(url))
-            throw new InvalidOperationException("Invalid SubDL download URL.");
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            !uri.Host.Equals("dl.subdl.com", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Untrusted SubDL download URL.");
 
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        if (!string.IsNullOrWhiteSpace(apiKey)) req.Headers.Add("X-API-Key", apiKey);
+        // Never attach credentials to a returned download URL.
 
-        using var resp = await http.SendAsync(req, token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         EnsureSuccess(resp, "SubDL download");
-
-        var bytes = await resp.Content.ReadAsByteArrayAsync(token);
-        if (bytes.Length > 15 * 1024 * 1024)
+        const int max = 15 * 1024 * 1024;
+        if (resp.Content.Headers.ContentLength is long length && length > max)
             throw new InvalidOperationException("SubDL archive exceeded safety size limit (15 MB).");
+        await using var stream = await resp.Content.ReadAsStreamAsync(deadline.Token);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(chunk.AsMemory(), deadline.Token)) > 0)
+        {
+            if (buffer.Length + read > max) throw new InvalidOperationException("SubDL archive exceeded safety size limit (15 MB).");
+            buffer.Write(chunk, 0, read);
+        }
+        var bytes = buffer.ToArray();
 
         var fileName = Path.GetFileName(new Uri(url).AbsolutePath);
         if (string.IsNullOrWhiteSpace(fileName)) fileName = candidate.Name + ".zip";

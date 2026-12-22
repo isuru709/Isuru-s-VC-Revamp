@@ -363,6 +363,9 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
 
             lastRawCandidates = result.RankedCandidates;
             ApplyModeRanking(lastRawCandidates, LatestProfile, SelectedUpdateMode);
+            RecommendedCandidate = result.RecommendedCandidate;
+            SelectedCandidate = result.RecommendedCandidate;
+            RecommendedCandidateSummary = result.Summary;
             SetStage(result.Cancelled ? FfmpegOperationStage.Failed : FfmpegOperationStage.Completed, result.Summary);
             setStatus(result.Summary);
             log("FFmpeg auto-search: " + result.Summary);
@@ -536,13 +539,7 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
             {
                 PersistValidationIntoCandidates(target, res.CandidateValidation);
             }
-            else if (!res.Success)
-            {
-                var syntheticFail = new FfmpegValidationReport(
-                    false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-                    [], [], [res.Message], [], DateTimeOffset.UtcNow);
-                PersistValidationIntoCandidates(target, syntheticFail);
-            }
+            // Operational errors without a real validation report must not poison the compatibility cache.
 
             SetStage(res.FinalStage, res.Message);
             setStatus(res.Message);

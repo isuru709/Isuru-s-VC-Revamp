@@ -77,6 +77,8 @@
               <TextBlock Classes="h2" Text="2. Find Subtitles" />
               <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                 <TextBox Text="{Binding SearchTitle}" Watermark="Movie or TV show title (works without a local file too)" />
+                <Button Grid.Column="1" Classes="primary" Content="Search" Command="{Binding SearchSubtitlesCommand}" IsEnabled="{Binding IsIdle}" />
+              </Grid>
                 <ItemsControl ItemsSource="{Binding ProviderStatuses}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -94,8 +96,11 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <Button Grid.Column="1" Classes="primary" Content="Search" Command="{Binding SearchSubtitlesCommand}" IsEnabled="{Binding IsIdle}" />
-              </Grid>
+              <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="4">
+                <Button Content="Search in mpv (no API key)" Command="{Binding SearchViaMpvCommand}" IsEnabled="{Binding IsIdle}" />
+                <Button Content="Import selected mpv subtitle" Command="{Binding ImportMpvSubtitleCommand}" IsEnabled="{Binding IsIdle}" />
+              </WrapPanel>
+              <TextBlock Classes="muted" TextWrapping="Wrap" Text="No-key search uses installed/enabled uosc in mpv. Select a video or play one first. After downloading and selecting a subtitle, import it here for sync or merging. Direct title-only search uses configured providers." />
 
               <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
                 <TextBlock Classes="label" Text="Primary language" />

@@ -433,19 +433,27 @@ public static class Stage18CompatibilityEngineTests
             check(impacts.Count == 2 && impacts.Any(x => x.Contains("libavcodec60")),
                 "Stage18-17a: ParseAptSimulationFfmpegImpacts detects transitive libavcodec/libavutil changes");
 
-            bool realAptExecuted = false;
-            var guardedPkg = new SystemPackageManagerService(
-                findUtility: u => u == "apt-get" ? "/usr/bin/apt-get" : (u == "pkexec" ? "/usr/bin/pkexec" : null),
-                runCommand: (exe, args, _) =>
-                {
-                    if (args.Contains("-s"))
-                        return Task.FromResult((0, simOutput, ""));
-                    realAptExecuted = true;
-                    return Task.FromResult((0, "installed", ""));
-                });
-            var blocked = await guardedPkg.InstallOrUpgradePackagesAsync(["mpv"], upgradeOnly: false, CancellationToken.None, blockIfTouchesFfmpeg: true);
-            check(!blocked.Success && !realAptExecuted && blocked.Message.Contains("APT simulation", StringComparison.OrdinalIgnoreCase),
-                "Stage18-17b: blockIfTouchesFfmpeg blocks APT transaction BEFORE execution when libav* would be modified");
+            // APT adapter integration is Linux-only; parser and snapshots run everywhere.
+            if (OperatingSystem.IsLinux())
+            {
+                bool realAptExecuted = false;
+                var guardedPkg = new SystemPackageManagerService(
+                    findUtility: u => u == "apt-get" ? "/usr/bin/apt-get" : (u == "pkexec" ? "/usr/bin/pkexec" : null),
+                    runCommand: (exe, args, _) =>
+                    {
+                        if (args.Contains("-s"))
+                            return Task.FromResult((0, simOutput, ""));
+                        realAptExecuted = true;
+                        return Task.FromResult((0, "installed", ""));
+                    });
+                var blocked = await guardedPkg.InstallOrUpgradePackagesAsync(["mpv"], upgradeOnly: false, CancellationToken.None, blockIfTouchesFfmpeg: true);
+                check(!blocked.Success && !realAptExecuted && blocked.Message.Contains("APT simulation", StringComparison.OrdinalIgnoreCase),
+                    "Stage18-17b: blockIfTouchesFfmpeg blocks APT transaction BEFORE execution when libav* would be modified");
+            }
+            else
+            {
+                Console.WriteLine("SKIP: Stage18-17b APT integration requires Linux.");
+            }
 
             var snap1 = new ManagedDependencyInstaller.FfmpegProtectionSnapshot("b1", false, "/usr/bin/ffmpeg", "hashA", "/usr/bin/ffprobe", "hashP", null, "", null, "", "/usr/bin/ffmpeg", "hashA", "/usr/bin/ffprobe", "hashP", "ffmpeg=6.1.1");
             var snapHashDrift = snap1 with { SystemFfmpegSha256 = "hashB" };

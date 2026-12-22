@@ -619,10 +619,10 @@ public sealed class FfmpegUpdateService
                     var res = await DownloadTestAndActivateAsync(
                         target, baseline, testOnly: true, allowCapabilityRegression: true,
                         onStage: onStage, onDownloadProgress: onDownloadProgress, token: token, profileForCache: profile);
-                    report = res.CandidateValidation ?? new FfmpegValidationReport(
-                        false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-                        [], [], [res.Message], [], DateTimeOffset.UtcNow);
-                    valCache.Save(target, profile, report);
+                    if (token.IsCancellationRequested) { cancelled = true; break; }
+                    report = res.CandidateValidation;
+                    if (report != null) valCache.Save(target, profile, report);
+                    else onStage?.Invoke(FfmpegOperationStage.Failed, res.Message);
                 }
             }
             catch (OperationCanceledException)
@@ -632,10 +632,8 @@ public sealed class FfmpegUpdateService
             }
             catch (Exception ex)
             {
-                report = new FfmpegValidationReport(
-                    false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-                    [], [], [ex.Message], [], DateTimeOffset.UtcNow);
-                valCache.Save(target, profile, report);
+                // Transport/process errors without a real test result are retryable.
+                onStage?.Invoke(FfmpegOperationStage.Failed, ex.Message);
             }
 
             tested++;
@@ -659,7 +657,7 @@ public sealed class FfmpegUpdateService
 
                 // Early stop: if a verified local/hardware candidate already wins cleanly without regression for SmartCompatible/MaximumHardwareSupport/LegacyCompatibility
                 if (report.Passed &&
-                    (mode is FfmpegUpdateMode.SmartCompatible or FfmpegUpdateMode.MaximumHardwareSupport or FfmpegUpdateMode.LegacyCompatibility))
+                    (mode == FfmpegUpdateMode.SmartCompatible))
                 {
                     var cmp = FfmpegCompatibilityService.CompareAgainstBaseline(baseline, report);
                     if (cmp.CandidatePreservesExistingCapabilities &&
@@ -675,7 +673,7 @@ public sealed class FfmpegUpdateService
         }
 
         var finalRanked = FfmpegCompatibilityService.RankCandidates(working, profile, mode);
-        var winner = FfmpegCompatibilityService.GetRecommendedCandidate(finalRanked);
+        var winner = FfmpegCompatibilityService.GetRecommendedCandidate(finalRanked.Where(c => c.ValidationResult is { Passed: true }));
         var summary = cancelled
             ? $"Auto-search cancelled after testing {tested} candidate(s). Verified results were cached."
             : winner != null
@@ -823,7 +821,7 @@ public sealed class FfmpegUpdateService
             while (manifest.ManagedInstallations.Count > 3)
             {
                 var oldest = manifest.ManagedInstallations
-                    .FirstOrDefault(m => m.BuildId != uniqueBuildId && m.BuildId != manifest.PreviousBuildId);
+                    .FirstOrDefault(m => !m.IsCustom && m.BuildId != uniqueBuildId && m.BuildId != manifest.PreviousBuildId);
                 if (oldest == null) break;
                 manifest.ManagedInstallations.Remove(oldest);
                 try { if (Directory.Exists(oldest.DirectoryPath)) Directory.Delete(oldest.DirectoryPath, true); } catch { }

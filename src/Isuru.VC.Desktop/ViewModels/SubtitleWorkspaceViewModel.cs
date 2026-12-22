@@ -398,8 +398,7 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             !localReady)
         {
             WorkspaceStatus =
-                "Online subtitle search requires an API key. " +
-                "Open Advanced search & provider credentials.";
+                "Direct provider search needs a key. For key-free search, select a video and click Search in mpv (no API key).";
 
             setStatus(WorkspaceStatus);
             log(WorkspaceStatus);
@@ -477,7 +476,8 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             var warnSuffix = outcome.ProviderWarnings.Count > 0
                 ? "  •  Notes: " + string.Join("; ", outcome.ProviderWarnings)
                 : "";
-            WorkspaceStatus = $"Found {SearchResults.Count} subtitle result(s).{warnSuffix}";
+            WorkspaceStatus = $"Found {SearchResults.Count} subtitle result(s).{warnSuffix}" +
+                (!openSubtitlesReady && !subDlReady ? " For online results without a key, click Search in mpv (no API key)." : "");
             setStatus(WorkspaceStatus);
             log(WorkspaceStatus);
         }
@@ -492,6 +492,86 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
             log(WorkspaceStatus);
         }
         finally { IsBusy = false; }
+    }
+
+    // No personal API key needed: delegate search to the installed uosc client.
+    [RelayCommand]
+    private async Task SearchViaMpv()
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            var player = getPlayer();
+            if (!player.UseManagedConfig || !player.EnableUosc || !player.ConfigService.IsUoscInstalledAndActive())
+                throw new InvalidOperationException("Install and enable uosc in Tools & Plugins and enable managed mpv configuration first.");
+            var selectedVideo = SelectedMediaItem?.VideoPath;
+            var media = selectedVideo;
+            if (!player.Controller.IsRunning)
+            {
+                if (string.IsNullOrWhiteSpace(media)) media = player.PlayerInput.Trim();
+                if (string.IsNullOrWhiteSpace(media))
+                    throw new InvalidOperationException("Select a video or enter a playable URL in Player first.");
+                player.PlayerInput = media;
+                await player.Play();
+            }
+            if (!player.Controller.IsRunning)
+                throw new InvalidOperationException("mpv did not start. Check Player status and dependency settings.");
+            if (!string.IsNullOrWhiteSpace(selectedVideo))
+            {
+                var active = await player.Controller.GetCurrentMediaPathAsync();
+                if (string.IsNullOrWhiteSpace(active) || !File.Exists(active) ||
+                    !string.Equals(Path.GetFullPath(selectedVideo), Path.GetFullPath(active), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new InvalidOperationException("mpv is playing another video. Stop it or select the currently playing video first.");
+            }
+            var result = await player.Controller.SendCommandAsync(["script-binding", "uosc/download-subtitles"]);
+            if (!result.Success) throw new InvalidOperationException(result.Error);
+            WorkspaceStatus = "Opened uosc subtitle search in mpv. Select and download a subtitle there, then click Import selected mpv subtitle. If the menu did not appear, restart mpv after enabling uosc or press Alt+S inside mpv.";
+        }
+        catch (Exception ex) { WorkspaceStatus = "mpv subtitle search: " + ex.Message; }
+        finally { IsBusy = false; setStatus(WorkspaceStatus); log(WorkspaceStatus); }
+    }
+
+    [RelayCommand]
+    private async Task ImportMpvSubtitle()
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            var player = getPlayer();
+            if (!player.Controller.IsRunning) throw new InvalidOperationException("Start mpv and select a downloaded external subtitle first.");
+            var active = await player.Controller.GetCurrentMediaPathAsync();
+            if (SelectedMediaItem != null && (string.IsNullOrWhiteSpace(active) || !File.Exists(active) ||
+                !string.Equals(Path.GetFullPath(SelectedMediaItem.VideoPath), Path.GetFullPath(active), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                throw new InvalidOperationException("Selected video does not match the active mpv video. Select the correct video before importing.");
+            var tracks = await player.Controller.GetSubtitleTracksAsync();
+            var track = tracks.FirstOrDefault(t => t.Selected && t.External && !string.IsNullOrWhiteSpace(t.ExternalFileName));
+            var file = track?.ExternalFileName;
+            if (string.IsNullOrWhiteSpace(file)) throw new InvalidOperationException("Select a downloaded external subtitle track in mpv first.");
+            if (!Path.IsPathRooted(file) && !string.IsNullOrWhiteSpace(active) && File.Exists(active))
+                file = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(active))!, file);
+            if (!Path.IsPathRooted(file) || !File.Exists(file)) throw new InvalidOperationException("The selected subtitle is not an accessible local file. Download it to disk first.");
+            if (!new[] { ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sbv" }.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The selected file is not a supported text subtitle.");
+            var full = Path.GetFullPath(file);
+            if (SelectedMediaItem == null && !string.IsNullOrWhiteSpace(active) && File.Exists(active)) AddVideos([active]);
+            LastDownloadedSubtitlePath = full;
+            MergeSubtitlePath = full;
+            SyncSubtitlePath = full;
+            if (!string.IsNullOrWhiteSpace(track!.Language)) MergeTrackTitle = SubtitleLanguage.FindByCode(track.Language).Name;
+            if (SelectedMediaItem != null)
+            {
+                SelectedMediaItem.MatchedSubtitlePath = full;
+                SelectedMediaItem.MatchedSubtitle = Path.GetFileName(full);
+                SelectedMediaItem.Language = string.IsNullOrWhiteSpace(track.Language) ? PrimaryLanguage.Code2 : SubtitleLanguage.FindByCode(track.Language).Code2;
+                // Require explicit batch approval; imported tracks are available for manual single-file merge.
+                SelectedMediaItem.Approved = false;
+            }
+            WorkspaceStatus = "Imported mpv subtitle: " + Path.GetFileName(full) + ". Ready for sync or manual merge.";
+        }
+        catch (Exception ex) { WorkspaceStatus = "mpv subtitle import: " + ex.Message; }
+        finally { IsBusy = false; setStatus(WorkspaceStatus); log(WorkspaceStatus); }
     }
 
     private async Task<string> DownloadSelectedCoreAsync(CancellationToken token)

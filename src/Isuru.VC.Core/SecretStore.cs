@@ -75,6 +75,8 @@ public sealed class SecretStore
         if (allowLinuxKeyring)
         {
             TryClearLinuxKeyring("opensubtitles_api_key");
+            TryClearLinuxKeyring("opensubtitles_user");
+            TryClearLinuxKeyring("opensubtitles_pass");
             TryClearLinuxKeyring("subdl_api_key");
         }
         try
@@ -92,9 +94,16 @@ public sealed class SecretStore
         {
             using var p = new Process { StartInfo = Tools.StartInfo(tool, ["lookup", "application", "isuru-vc", "key", key]) };
             p.Start();
-            var stdout = p.StandardOutput.ReadToEnd();
-            if (!p.WaitForExit(2000)) { Tools.Kill(p); return null; }
-            return p.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout) ? stdout.Trim() : null;
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                Task.WhenAll(p.WaitForExitAsync(timeout.Token), stdoutTask, stderrTask).WaitAsync(timeout.Token).GetAwaiter().GetResult();
+                var stdout = stdoutTask.GetAwaiter().GetResult();
+                return p.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout) ? stdout.Trim() : null;
+            }
+            catch (OperationCanceledException) { Tools.Kill(p); return null; }
         }
         catch { return null; }
     }
@@ -109,10 +118,17 @@ public sealed class SecretStore
             psi.RedirectStandardInput = true;
             using var p = new Process { StartInfo = psi };
             p.Start();
-            p.StandardInput.Write(value);
-            p.StandardInput.Close();
-            if (!p.WaitForExit(2500)) { Tools.Kill(p); return false; }
-            return p.ExitCode == 0;
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+            try
+            {
+                p.StandardInput.WriteAsync(value.AsMemory(), timeout.Token).GetAwaiter().GetResult();
+                p.StandardInput.Close();
+                Task.WhenAll(p.WaitForExitAsync(timeout.Token), stdoutTask, stderrTask).WaitAsync(timeout.Token).GetAwaiter().GetResult();
+                return p.ExitCode == 0;
+            }
+            catch (OperationCanceledException) { Tools.Kill(p); return false; }
         }
         catch { return false; }
     }
