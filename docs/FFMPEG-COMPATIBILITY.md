@@ -5,21 +5,16 @@ Website: [https://isuruhub.us](https://isuruhub.us)
 ## Why Latest FFmpeg Is Not Always Most Compatible
 Newer FFmpeg releases compile against newer NVIDIA `nv-codec-headers` (requiring newer NVIDIA drivers, e.g. driver `570+` for Video Codec SDK 13.0 / FFmpeg 9.x, `550.54+` for 8.x, `530.41+` for 7.x), newer Intel oneVPL runtimes, or newer glibc / Mesa VA-API shared libraries on Linux. Blindly installing the newest release can break working GPU encoding on stable machines.
 
-## Unified Paired Resolution (`FfmpegInstallationService`)
-Isuru's VC never resolves `ffmpeg` and `ffprobe` independently across `PATH`. Instead, it resolves and validates a **strongly typed, paired `FfmpegInstallation`**:
-1. **Custom Installation** (when selected in `05 Tools & Plugins`)
-2. **Active Application-Managed Installation** (`IsuruVC/tools/ffmpeg/installations/<build-id>/`)
-3. **Bundled `tools/`** next to the application executable (never searches untrusted current working directory)
-4. **System / `PATH`** installation
+## Unified Private Paired Resolution (`FfmpegInstallationService`)
+Isuru's VC **strictly** resolves and validates a paired private `FfmpegInstallation` exclusively inside `IsuruVC/tools/ffmpeg/installations/`. It never searches system `PATH`, `/usr/bin`, WinGet, or APT, and never falls back to system-installed FFmpeg or FFprobe. User-selected custom folders are validated and imported (copied) into the private managed store.
 
-Both executables must exist in the same directory, have execute permissions, return exit code `0` for `-version`, and report matching version tokens. Each active conversion, download, or subtitle merge job pins its validated `FfmpegInstallation` for the full duration of the operation under `DependencyOperationLock`.
+Both executables must exist in the same private directory, have execute permissions, match the host OS/architecture, return exit code `0` for `-version`, and report matching version tokens. Each active conversion, download, subtitle merge, or `ffsubsync` job pins its validated `FfmpegInstallation` under `DependencyOperationLock`.
 
-## Trusted Official Build Sources (`https://ffmpeg.org/download.html`)
-Isuru's VC only queries approved HTTPS sources listed on the official FFmpeg download page:
-- **Linux**: System distribution packages (APT/dpkg, RPM, Pacman) preferred when matching host Mesa/VA-API libraries; official **BtbN FFmpeg-Builds** (`github.com/BtbN/FFmpeg-Builds/releases`) with published `checksums.sha256` (`linux64` / `linuxarm64`).
-- **Windows**: Official **Gyan.dev** (`www.gyan.dev/ffmpeg/builds/`, with published `.sha256`) and **BtbN FFmpeg-Builds** (`win64` / `winarm64`).
+## Trusted Official Private Build Sources (`https://ffmpeg.org/download.html`)
+- **Windows**: Official **Gyan.dev** (`www.gyan.dev/ffmpeg/builds/`, published `.sha256`) and **BtbN FFmpeg-Builds** (`github.com/BtbN/FFmpeg-Builds/releases`, `win64`/`winarm64`, `checksums.sha256`).
+- **Linux**: Official **BtbN FFmpeg-Builds** (`linux64`/`linuxarm64`, `checksums.sha256`) and user-imported private validated builds. Note: BtbN static Linux builds do not dynamically load distro Mesa/Intel VA-API `.so` drivers on Ubuntu 24.04 (`0` VAAPI encoders verified on BtbN 9.1 static Linux; CPU encoders, MP3, libass burn-in, and MKV/MP4 muxing all pass). On Linux systems where VAAPI is required, import a VAAPI-enabled private FFmpeg build into the private store.
 
-Arbitrary download sites are rejected, and redirects are verified against an explicit HTTPS host allowlist.
+**Exclusion from Update All**: `ManagedDependencyInstaller.UpdateAllNonFfmpegToolsAsync` hard-blocks any FFmpeg or FFprobe modification in core code and verifies active FFmpeg/FFprobe identity invariance before and after execution.
 
 ## Multi-Factor Ranking Algorithm (`FfmpegCompatibilityService.RankCandidates`)
 Candidates are never ranked solely by version number:

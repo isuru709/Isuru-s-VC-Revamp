@@ -136,6 +136,10 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject
 
     public event Action<string, string>? RequestOpenInConverter;
     public event Action<string>? RequestOpenInPlayer;
+    public event Action? RequestInstallFfsubsync;
+
+    [RelayCommand]
+    private void InstallMissingFfsubsync() => RequestInstallFfsubsync?.Invoke();
 
     public SubtitleWorkspaceViewModel(
         SecretStore secrets,

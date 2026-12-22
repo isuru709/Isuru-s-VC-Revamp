@@ -3,143 +3,162 @@
              xmlns:vm="using:Isuru.VC.Desktop.ViewModels"
              x:Class="Isuru.VC.Desktop.Views.FfmpegCompatibilityView"
              x:DataType="vm:FfmpegCompatibilityViewModel">
-  <Border Classes="card">
-    <StackPanel Spacing="12">
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-        <StackPanel Spacing="2">
-          <TextBlock Classes="sec" Text="FFMPEG COMPATIBILITY &amp; SMART UPDATES" />
-          <TextBlock Classes="sub" Text="Selects the newest verified compatible FFmpeg build for your GPU, drivers, and OS — never overwrites system files." TextWrapping="Wrap" />
+  <StackPanel Spacing="12">
+    <!-- Clean-machine Missing Private FFmpeg callout -->
+    <Border Classes="warning" IsVisible="{Binding IsFfmpegMissing}">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+        <StackPanel Spacing="2" VerticalAlignment="Center">
+          <TextBlock FontWeight="Bold" Foreground="{DynamicResource WarningFgBrush}" Text="Missing Private FFmpeg &amp; FFprobe" />
+          <TextBlock Foreground="{DynamicResource WarningFgBrush}" TextWrapping="Wrap" FontSize="12"
+                     Text="Isuru's VC uses strictly private application-managed FFmpeg builds (never system PATH). Install a verified compatible FFmpeg pair below or import a local build into the private store." />
         </StackPanel>
-        <Border Classes="pill" VerticalAlignment="Top">
-          <TextBlock FontWeight="SemiBold" FontSize="11.5" Text="{Binding StageLabel}" />
-        </Border>
+        <Button Grid.Column="1" Classes="primary" Content="Install Compatible FFmpeg"
+                Command="{Binding InstallCompatibleFfmpegCommand}"
+                IsEnabled="{Binding IsIdle}" VerticalAlignment="Center" />
       </Grid>
+    </Border>
 
-      <!-- Compatibility Badges -->
-      <ItemsControl ItemsSource="{Binding Badges}">
-        <ItemsControl.ItemsPanel>
-          <ItemsPanelTemplate>
-            <WrapPanel Orientation="Horizontal" />
-          </ItemsPanelTemplate>
-        </ItemsControl.ItemsPanel>
-        <ItemsControl.ItemTemplate>
-          <DataTemplate x:DataType="x:String">
-            <Border Classes="pill" Margin="0,0,6,6">
-              <TextBlock FontSize="11.5" FontWeight="SemiBold" Text="{Binding}" />
-            </Border>
-          </DataTemplate>
-        </ItemsControl.ItemTemplate>
-      </ItemsControl>
-
-      <!-- Active Installation & Hardware Profile Grid -->
-      <Border Classes="pill" Padding="12,10">
-        <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" ColumnSpacing="16" RowSpacing="5">
-          <TextBlock Grid.Row="0" Grid.Column="0" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Active FFmpeg: " />
-            <Run Text="{Binding ActiveFfmpegVersion}" />
-          </TextBlock>
-          <TextBlock Grid.Row="0" Grid.Column="1" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Active FFprobe: " />
-            <Run Text="{Binding ActiveFfprobeVersion}" />
-          </TextBlock>
-          <TextBlock Grid.Row="1" Grid.Column="0" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Source: " />
-            <Run Text="{Binding ActiveSource}" />
-          </TextBlock>
-          <TextBlock Grid.Row="1" Grid.Column="1" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Architecture: " />
-            <Run Text="{Binding CpuArchitecture}" />
-          </TextBlock>
-          <TextBlock Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Location: " />
-            <Run Text="{Binding ActiveLocation}" />
-          </TextBlock>
-          <TextBlock Grid.Row="3" Grid.Column="0" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Detected GPUs: " />
-            <Run Text="{Binding DetectedGpusSummary}" />
-          </TextBlock>
-          <TextBlock Grid.Row="3" Grid.Column="1" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Drivers: " />
-            <Run Text="{Binding DriverVersionsSummary}" />
-          </TextBlock>
-          <TextBlock Grid.Row="4" Grid.Column="0" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Working Encoders: " />
-            <Run Text="{Binding CompatibleEncoderSummary}" />
-          </TextBlock>
-          <TextBlock Grid.Row="4" Grid.Column="1" TextWrapping="Wrap">
-            <Run FontWeight="SemiBold" Text="Last Verified: " />
-            <Run Text="{Binding LastVerifiedText}" />
-          </TextBlock>
+    <Border Classes="card">
+      <StackPanel Spacing="12">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+          <StackPanel Spacing="2">
+            <TextBlock Classes="h2" Text="FFmpeg Compatibility &amp; Smart Updates (Private Only)" />
+            <TextBlock Classes="muted" Text="Selects the newest verified private FFmpeg build compatible with your GPU and drivers. Excluded from Update All." TextWrapping="Wrap" />
+          </StackPanel>
+          <Border Classes="subtle" Padding="10,5" VerticalAlignment="Top">
+            <TextBlock FontWeight="SemiBold" FontSize="12" Text="{Binding StageLabel}" />
+          </Border>
         </Grid>
-      </Border>
 
-      <!-- Update Mode & Recommended Build -->
-      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
-        <StackPanel Spacing="4" Width="280">
-          <TextBlock Classes="sec" Text="UPDATE MODE" />
-          <ComboBox ItemsSource="{Binding UpdateModes}"
-                    SelectedItem="{Binding SelectedUpdateMode}"
-                    IsEnabled="{Binding IsIdle}"
-                    HorizontalAlignment="Stretch" />
-        </StackPanel>
-        <StackPanel Grid.Column="1" Spacing="4">
-          <TextBlock Classes="sec" Text="RECOMMENDED COMPATIBLE CANDIDATE" />
-          <TextBlock Classes="sub" Text="{Binding RecommendedCandidateSummary}" TextWrapping="Wrap" />
-        </StackPanel>
-      </Grid>
-
-      <!-- Action Buttons -->
-      <WrapPanel Orientation="Horizontal">
-        <Button Classes="primary" Content="Detect Best Compatible Build" Command="{Binding DetectBestCompatibleBuildCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Check for Updates" Command="{Binding CheckForUpdatesCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Download &amp; Test" Command="{Binding DownloadAndTestSelectedCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Classes="primary" Content="Update to Recommended Version" Command="{Binding UpdateToRecommendedCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Test Current Installation" Command="{Binding TestCurrentInstallationCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Select Custom FFmpeg Installation" Click="SelectCustomFfmpeg_Click" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Restore Previous Version" Command="{Binding RestorePreviousVersionCommand}" IsEnabled="{Binding CanRestorePrevious}" Margin="0,0,8,8" />
-        <Button Content="Use System FFmpeg" Command="{Binding UseSystemFfmpegCommand}" IsEnabled="{Binding IsIdle}" Margin="0,0,8,8" />
-        <Button Content="Open Installation Folder" Command="{Binding OpenInstallationFolderCommand}" Margin="0,0,8,8" />
-        <Button Content="Copy Compatibility Report" Click="CopyReport_Click" Margin="0,0,8,8" />
-        <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" Margin="0,0,8,8" />
-      </WrapPanel>
-
-      <ProgressBar Value="{Binding OperationProgress}" Maximum="100" Height="6" IsVisible="{Binding IsBusy}" />
-      <TextBlock Classes="sub" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
-
-      <!-- Discovered Trusted Candidates -->
-      <StackPanel Spacing="6" IsVisible="{Binding Candidates.Count}">
-        <TextBlock Classes="sec" Text="TRUSTED CANDIDATES (OFFICIAL FFMPEG.ORG SOURCES)" />
-        <ListBox ItemsSource="{Binding Candidates}" SelectedItem="{Binding SelectedCandidate}" MaxHeight="190">
-          <ListBox.ItemTemplate>
-            <DataTemplate>
-              <Grid ColumnDefinitions="190,90,110,130,*" ColumnSpacing="8" Margin="2,3">
-                <TextBlock Grid.Column="0" FontWeight="SemiBold" Text="{Binding Provider}" TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Column="1" Text="{Binding Version}" />
-                <TextBlock Grid.Column="2" Text="{Binding Confidence}" />
-                <TextBlock Grid.Column="3" Text="{Binding IntegrityLabel}" FontSize="11.5" />
-                <TextBlock Grid.Column="4" Classes="sub" Text="{Binding RecommendationNote}" TextTrimming="CharacterEllipsis" />
-              </Grid>
+        <!-- Compatibility Badges -->
+        <ItemsControl ItemsSource="{Binding Badges}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="x:String">
+              <Border Classes="subtle" Padding="8,3">
+                <TextBlock FontSize="11.5" FontWeight="SemiBold" Text="{Binding}" />
+              </Border>
             </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
-      </StackPanel>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
 
-      <!-- Update History -->
-      <StackPanel Spacing="4" IsVisible="{Binding History.Count}">
-        <TextBlock Classes="sec" Text="UPDATE &amp; VERIFICATION HISTORY" />
-        <ListBox ItemsSource="{Binding History}" MaxHeight="120">
-          <ListBox.ItemTemplate>
-            <DataTemplate>
-              <Grid ColumnDefinitions="145,100,110,*" ColumnSpacing="8" Margin="2,2">
-                <TextBlock Grid.Column="0" Classes="sub" Text="{Binding Timestamp, StringFormat='{}{0:yyyy-MM-dd HH:mm}'}" />
-                <TextBlock Grid.Column="1" FontWeight="SemiBold" Text="{Binding Action}" />
-                <TextBlock Grid.Column="2" Text="{Binding Version}" />
-                <TextBlock Grid.Column="3" Classes="sub" Text="{Binding Summary}" TextTrimming="CharacterEllipsis" />
-              </Grid>
-            </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
+        <!-- Active Installation Summary (Responsive wrapping cards — no clipping at 1024x768) -->
+        <Border Classes="subtle" Padding="12,10">
+          <StackPanel Spacing="6">
+            <WrapPanel Orientation="Horizontal" ItemSpacing="24" LineSpacing="6">
+              <TextBlock TextWrapping="Wrap">
+                <Run FontWeight="SemiBold" Text="Active FFmpeg: " />
+                <Run Text="{Binding ActiveFfmpegVersion}" />
+              </TextBlock>
+              <TextBlock TextWrapping="Wrap">
+                <Run FontWeight="SemiBold" Text="Active FFprobe: " />
+                <Run Text="{Binding ActiveFfprobeVersion}" />
+              </TextBlock>
+              <TextBlock TextWrapping="Wrap">
+                <Run FontWeight="SemiBold" Text="Source: " />
+                <Run Text="{Binding ActiveSource}" />
+              </TextBlock>
+              <TextBlock TextWrapping="Wrap">
+                <Run FontWeight="SemiBold" Text="Architecture: " />
+                <Run Text="{Binding CpuArchitecture}" />
+              </TextBlock>
+              <TextBlock TextWrapping="Wrap">
+                <Run FontWeight="SemiBold" Text="Last Verified: " />
+                <Run Text="{Binding LastVerifiedText}" />
+              </TextBlock>
+            </WrapPanel>
+            <TextBlock TextWrapping="Wrap" FontSize="12" ToolTip.Tip="{Binding ActiveLocation}">
+              <Run FontWeight="SemiBold" Text="Private Location: " />
+              <Run Text="{Binding ActiveLocation}" />
+            </TextBlock>
+            <TextBlock TextWrapping="Wrap" FontSize="12">
+              <Run FontWeight="SemiBold" Text="Detected GPUs: " />
+              <Run Text="{Binding DetectedGpusSummary}" />
+              <Run Text="  •  " />
+              <Run FontWeight="SemiBold" Text="Drivers: " />
+              <Run Text="{Binding DriverVersionsSummary}" />
+            </TextBlock>
+            <TextBlock TextWrapping="Wrap" FontSize="12">
+              <Run FontWeight="SemiBold" Text="Working Encoders: " />
+              <Run Text="{Binding CompatibleEncoderSummary}" />
+            </TextBlock>
+          </StackPanel>
+        </Border>
+
+        <!-- Update Mode & Recommended Build -->
+        <WrapPanel Orientation="Horizontal" ItemSpacing="16" LineSpacing="8">
+          <StackPanel Spacing="4" MinWidth="260" MaxWidth="340">
+            <TextBlock Classes="label" Text="Update mode" />
+            <ComboBox ItemsSource="{Binding UpdateModes}"
+                      SelectedItem="{Binding SelectedUpdateMode}"
+                      IsEnabled="{Binding IsIdle}"
+                      HorizontalAlignment="Stretch" />
+          </StackPanel>
+          <StackPanel Spacing="4" MaxWidth="640">
+            <TextBlock Classes="label" Text="Recommended compatible build" />
+            <TextBlock Classes="muted" Text="{Binding RecommendedCandidateSummary}" TextWrapping="Wrap" />
+          </StackPanel>
+        </WrapPanel>
+
+        <!-- Action Buttons (Wrapping cleanly across all window sizes) -->
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+          <Button Classes="primary" Content="Install Compatible FFmpeg" Command="{Binding InstallCompatibleFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Detect Best Build" Command="{Binding DetectBestCompatibleBuildCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Download &amp; Test" Command="{Binding DownloadAndTestSelectedCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Test Current Installation" Command="{Binding TestCurrentInstallationCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Import Private FFmpeg Folder" Click="SelectCustomFfmpeg_Click" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Restore Previous Version" Command="{Binding RestorePreviousVersionCommand}" IsEnabled="{Binding CanRestorePrevious}" />
+          <Button Content="Open Private Folder" Command="{Binding OpenInstallationFolderCommand}" />
+          <Button Content="Copy Compatibility Report" Click="CopyReport_Click" />
+          <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" />
+        </WrapPanel>
+
+        <ProgressBar Value="{Binding OperationProgress}" Maximum="100" Height="6" IsVisible="{Binding IsBusy}" />
+        <TextBlock Classes="muted" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
+
+        <!-- Discovered Trusted Candidates (Responsive stacked row layout — zero overlapping columns) -->
+        <StackPanel Spacing="6" IsVisible="{Binding Candidates.Count}">
+          <TextBlock Classes="label" Text="Trusted Private Candidates (Official ffmpeg.org Sources)" />
+          <ListBox ItemsSource="{Binding Candidates}" SelectedItem="{Binding SelectedCandidate}" MaxHeight="200">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Spacing="2" Margin="4,4">
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="10" LineSpacing="2">
+                    <TextBlock FontWeight="SemiBold" Text="{Binding Provider}" />
+                    <TextBlock Text="{Binding Version}" />
+                    <TextBlock FontWeight="SemiBold" Text="{Binding Confidence}" />
+                    <TextBlock Classes="muted" FontSize="11.5" Text="{Binding IntegrityLabel}" />
+                  </WrapPanel>
+                  <TextBlock Classes="muted" FontSize="11.5" Text="{Binding RecommendationNote}" TextWrapping="Wrap" />
+                </StackPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </StackPanel>
+
+        <!-- Update History -->
+        <StackPanel Spacing="4" IsVisible="{Binding History.Count}">
+          <TextBlock Classes="label" Text="Update &amp; Verification History" />
+          <ListBox ItemsSource="{Binding History}" MaxHeight="140">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Spacing="1" Margin="4,3">
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="10">
+                    <TextBlock Classes="muted" FontSize="11.5" Text="{Binding Timestamp, StringFormat='{}{0:yyyy-MM-dd HH:mm}'}" />
+                    <TextBlock FontWeight="SemiBold" FontSize="12" Text="{Binding Action}" />
+                    <TextBlock FontSize="12" Text="{Binding Version}" />
+                  </WrapPanel>
+                  <TextBlock Classes="muted" FontSize="11.5" Text="{Binding Summary}" TextWrapping="Wrap" />
+                </StackPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </StackPanel>
       </StackPanel>
-    </StackPanel>
-  </Border>
+    </Border>
+  </StackPanel>
 </UserControl>

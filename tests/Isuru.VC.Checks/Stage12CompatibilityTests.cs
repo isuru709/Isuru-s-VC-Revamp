@@ -34,8 +34,8 @@ public static class Stage12CompatibilityTests
         Directory.CreateDirectory(tmpRoot);
         try
         {
-            // 1. Real unified FFmpeg + FFprobe resolution & full staged baseline validation
-            var installSvc = new FfmpegInstallationService(Path.Combine(tmpRoot, "appdata"));
+            // 1. Real unified private FFmpeg + FFprobe resolution & full staged baseline validation
+            var installSvc = new FfmpegInstallationService(ManagedToolRegistry.Default.AppDataRoot);
             var active = await installSvc.ResolveActiveAsync(forceRefresh: true);
             check(active != null && active.IsValidPair, "Stage12 Real FFmpeg: Unified paired FFmpeg + FFprobe resolved");
 

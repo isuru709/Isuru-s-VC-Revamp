@@ -3,10 +3,21 @@
 Website: [https://isuruhub.us](https://isuruhub.us)
 
 ## How Isuru's VC Detects & Verifies GPU Encoders
-Isuru's VC **never** populates the Converter dropdown from GPU vendor names or `ffmpeg -encoders` listings alone. Every encoder is tested against actual bounded FFmpeg probe jobs:
-- **8-bit, 10-bit, and optional 12-bit** are verified separately (`libvvenc` mandatory 10-bit is excluded from ordinary 8-bit mode; `libsvtav1` never offers invalid 12-bit).
-- **Multi-GPU systems**: All usable Linux VA-API `/dev/dri/renderD*` nodes and multiple NVIDIA GPUs (`-gpu 0`, `-gpu 1`, ...) are probed individually and retained; a **GPU device** selector appears automatically in `01 Convert` when more than one verified device is available for the selected encoder.
-- **Cache Fingerprinting**: Cached probe results include the FFmpeg & FFprobe SHA-256 hashes, build configuration, OS/kernel version, GPU driver versions, render-node permissions, and encoder preset schema version. Any binary, driver, hardware, or permission change automatically invalidates the cache. Transient failures (`TimedOut`, `ResourceExhausted`) expire after 5 minutes.
+Isuru's VC **never** populates the Converter dropdown from GPU vendor names or `ffmpeg -encoders` listings alone. Every encoder is verified using an **8-level probe pipeline** that cleanly separates **minimal hardware encoder initialization** from **preset flag validation**:
+1. **Binary & Encoder Inventory**: Verifies the paired private `FFmpeg` + `FFprobe` binaries and checks compiled encoder support.
+2. **Minimal Hardware Init (8-bit)**: Tests whether the GPU encoder initializes at all with minimal flags (`MinimalInitArgs`), distinguishing hardware/driver failures from preset argument incompatibilities.
+3. **Legacy Compatible Preset (8-bit)**: Validates the active `LegacyCompatible` (default) preset flags (e.g., QSV `-b:v 0`, NVENC `-rc vbr -b:v 0`, AMF compatible options).
+4. **Legacy Original Preset (8-bit)**: Checks verbatim `LegacyOriginal` VB.NET flags (e.g., NVENC `vbr_hq`, legacy AMF flags) so users can inspect exact compatibility in **Encoder Command Diagnostics**.
+5. **10-bit Hardware/Software Verification**: Independently verifies 10-bit pixel formats (`p010le` / `yuv420p10le`); `libvvenc` (10-bit only) is excluded from ordinary 8-bit mode.
+6. **12-bit Optional Verification**: Verified strictly for `libx265` and `libaom-av1` (`libsvtav1` never offers invalid 12-bit).
+7. **Multi-GPU Device Binding**: All usable Linux VA-API `/dev/dri/renderD*` nodes and multiple NVIDIA GPUs (`-gpu 0`, `-gpu 1`, ...) are probed individually and retained; a **GPU device** selector appears automatically in `01 Convert` when more than one verified device is available. For encoders whose FFmpeg CLI does not expose deterministic GPU index binding (such as AMF and QSV without explicit QSV device paths), the selector honestly displays **`Automatic (driver default)`** instead of fabricating fake device binding.
+8. **Cache Fingerprinting**: Cached probe results include the private FFmpeg & FFprobe SHA-256 hashes, build configuration, OS/kernel version, GPU driver versions, render-node permissions, and encoder preset schema version. Any binary, driver, hardware, or permission change automatically invalidates the cache. Transient failures (`TimedOut`, `ResourceExhausted`) expire after 5 minutes.
+
+### Encoder Command Diagnostics (`05 Tools & Plugins -> GPU Diagnostics`)
+Expand **Encoder Command Diagnostics** to inspect the exact FFmpeg command-line arguments, hardware initialization flags, and profile mode (`LegacyCompatible` vs `LegacyOriginal`) generated for any encoder/profile combination before starting an encode.
+
+### Private Static Linux FFmpeg & VA-API Note
+Official static Linux FFmpeg builds (such as BtbN `linux64-gpl`) bundle `libva` statically without dynamic Mesa/Intel VA-API driver discovery, which causes VA-API probes to fail on Ubuntu even when `/dev/dri/renderD*` is readable/writable. If you require Linux VA-API hardware encoding with private FFmpeg, use **Import Custom FFmpeg Folder** in `05 Tools & Plugins -> FFmpeg Compatibility` to import a VA-API-enabled FFmpeg+FFprobe bundle into the private store.
 
 ## Failure Classifications & Corrective Actions (`05 Tools & Plugins`)
 

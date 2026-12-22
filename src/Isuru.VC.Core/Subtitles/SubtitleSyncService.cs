@@ -86,6 +86,9 @@ public sealed class SubtitleSyncService
 
     public static string SaveAdjustedSubtitle(string originalPath, string adjustedContent, string suffix = "synced")
     {
+        if (string.IsNullOrWhiteSpace(adjustedContent))
+            throw new InvalidOperationException("Adjusted subtitle content is empty.");
+
         var full = Path.GetFullPath(originalPath);
         var dir = Path.GetDirectoryName(full) ?? Environment.CurrentDirectory;
         var stem = Path.GetFileNameWithoutExtension(full);
@@ -95,8 +98,18 @@ public sealed class SubtitleSyncService
         while (File.Exists(dest) || string.Equals(dest, full, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             dest = Path.Combine(dir, $"{stem}.{suffix} ({n++}){ext}");
 
-        File.WriteAllText(dest, adjustedContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        return Path.GetFullPath(dest);
+        // Atomic write via unique temp file so cancellation/error never leaves a partial subtitle file
+        var tmp = Path.Combine(dir, $".isuru-sub-{Environment.ProcessId}-{Guid.NewGuid():N}{ext}");
+        try
+        {
+            File.WriteAllText(tmp, adjustedContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, dest, overwrite: false);
+            return Path.GetFullPath(dest);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+        }
     }
 
     public static bool IsAutoSyncAvailable() => Tools.Find("ffsubsync") != null;
@@ -105,11 +118,14 @@ public sealed class SubtitleSyncService
         string videoPath,
         string subtitlePath,
         Action<string>? onLog = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        Isuru.VC.Core.Dependencies.DependencyOperationLock? opLock = null)
     {
         var exe = Tools.Find("ffsubsync")
-            ?? throw new InvalidOperationException("Optional 'ffsubsync' tool is not installed. Manual offset, FPS, and two-point sync remain available offline.");
+            ?? throw new InvalidOperationException("Private 'ffsubsync' is not installed. Click 'Install Missing Dependency' or open Tools & Plugins.");
+        _ = Tools.Require("ffmpeg"); // Ensure private FFmpeg is available for ffsubsync audio extraction
 
+        using var lease = opLock?.AcquireMediaJobLease("Subtitle auto-sync (ffsubsync)");
         var fullSub = Path.GetFullPath(subtitlePath);
         var dir = Path.GetDirectoryName(fullSub) ?? Environment.CurrentDirectory;
         var stem = Path.GetFileNameWithoutExtension(fullSub);
@@ -118,10 +134,20 @@ public sealed class SubtitleSyncService
         int n = 2;
         while (File.Exists(dest)) dest = Path.Combine(dir, $"{stem}.autosync ({n++}){ext}");
 
-        await new RunningJob().Run(exe, [videoPath, "-i", fullSub, "-o", dest], null, (line, _) => onLog?.Invoke(line), token);
-        if (!File.Exists(dest) || new FileInfo(dest).Length == 0)
-            throw new IOException("ffsubsync did not produce a synchronized subtitle file.");
-        return dest;
+        var tmp = Path.Combine(dir, $".isuru-autosync-{Environment.ProcessId}-{Guid.NewGuid():N}{ext}");
+        try
+        {
+            await new RunningJob().Run(exe, [videoPath, "-i", fullSub, "-o", tmp], null, (line, _) => onLog?.Invoke(line), token);
+            token.ThrowIfCancellationRequested();
+            if (!File.Exists(tmp) || new FileInfo(tmp).Length == 0)
+                throw new IOException("ffsubsync did not produce a valid synchronized subtitle file.");
+            File.Move(tmp, dest, overwrite: false);
+            return dest;
+        }
+        finally
+        {
+            if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+        }
     }
 
     private static TimeSpan TransformTime(TimeSpan original, double offsetMs, double scale)

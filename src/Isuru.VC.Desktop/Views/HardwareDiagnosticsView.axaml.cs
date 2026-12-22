@@ -15,4 +15,20 @@ public partial class HardwareDiagnosticsView : UserControl
         if (top?.Clipboard != null)
             await top.Clipboard.SetTextAsync(vm.BuildDiagnosticReportText());
     }
+
+    private async void CopyCommand_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not HardwareDiagnosticsViewModel vm) return;
+        var top = TopLevel.GetTopLevel(this);
+        if (top?.Clipboard != null)
+            await top.Clipboard.SetTextAsync(vm.SelectedFfmpegCommand);
+    }
+
+    private async void CopySelectedDiag_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not HardwareDiagnosticsViewModel vm) return;
+        var top = TopLevel.GetTopLevel(this);
+        if (top?.Clipboard != null)
+            await top.Clipboard.SetTextAsync(vm.SelectedDiagnosticReport);
+    }
 }

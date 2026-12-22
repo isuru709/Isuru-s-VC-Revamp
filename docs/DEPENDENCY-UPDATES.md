@@ -7,32 +7,21 @@ Website: [https://isuruhub.us](https://isuruhub.us)
 - **No System File Overwrites**: Application-managed updates live strictly inside your user app-data folder (`IsuruVC/tools/` and `IsuruVC/mpv-config/`). System binaries such as `/usr/bin/ffmpeg` and `/usr/bin/mpv` and personal user configs (`~/.config/mpv`, `%APPDATA%\mpv`) are never modified.
 - **Offline Ready**: If all required tools (`ffmpeg`, `ffprobe`, `yt-dlp`, `mpv`, `deno`) are already installed, both the app and the setup scripts work offline without requiring network downloads.
 
-## Linux (Ubuntu / Debian)
-Inspect existing tools and install only missing dependencies (never blindly replaces a working FFmpeg pair; skips `sudo` if everything is installed):
-```bash
-bash scripts/setup-linux.sh
-export PATH="$HOME/.dotnet:$HOME/.local/bin:$HOME/.deno/bin:$PATH"
-bash scripts/check-tools.sh
-```
-Updating package-managed tools on Linux:
-- **FFmpeg & FFprobe (APT)**: `sudo apt update && sudo apt upgrade ffmpeg` (or use **05 Tools & Plugins → FFmpeg Compatibility & Smart Updates** for isolated app-managed testing/builds).
-- **mpv (APT)**: `sudo apt update && sudo apt upgrade mpv` (or Flatpak: `flatpak update io.mpv.Mpv`).
-- **yt-dlp (pipx)**: `pipx upgrade yt-dlp`
-- **Deno**: `deno upgrade`
-- **Optional `ffsubsync`**: `pipx install ffsubsync`
+## Strict Private Application-Managed Architecture (`ManagedToolRegistry`)
+All media tools live strictly inside `IsuruVC/tools/`:
+- `tools/ffmpeg/{installations,staging}` — Exclusively managed by **FFmpeg Compatibility & Smart Updates** (NEVER modified by `Update All Tools`).
+- `tools/yt-dlp/{active,previous}` — Official standalone GitHub Releases (`SHA2-256SUMS` verified; no system Python/pipx).
+- `tools/deno/{active,previous}` — Official GitHub Releases (explicitly wired to private `yt-dlp`).
+- `tools/mpv/{active,previous}` — Official Windows portable builds (`mpv.io/installation/`) or imported private Linux portable bundle (never falls back to `/usr/bin/mpv`).
+- `tools/python/{active,previous}` — Official standalone `python-build-standalone` runtime (no system Python/pip/pipx).
+- `tools/ffsubsync/{environments,active-environment.json}` — Isolated private Python venv configured with private `FFMPEG_BINARY` / `FFPROBE_BINARY`.
+- `mpv-config/` — Managed `uosc` & `thumbfast` plugins with streaming byte ceilings, SHA-256 verification, symlink rejection, disabled-state preservation, and atomic rollback.
 
-## Windows (PowerShell)
-Inspect existing tools and install only missing packages via WinGet (preserves an existing working FFmpeg pair and warns on FFmpeg/FFprobe directory mismatches):
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
-# Reopen PowerShell if PATH changed
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-tools.ps1
-```
-Updating WinGet tools on Windows:
-- **FFmpeg**: Use **05 Tools & Plugins → FFmpeg Compatibility & Smart Updates** (recommended for verified GPU compatibility) or `winget upgrade -e --id Gyan.FFmpeg`.
-- **yt-dlp**: `winget upgrade -e --id yt-dlp.yt-dlp`
-- **Deno**: `deno upgrade` or `winget upgrade -e --id DenoLand.Deno`
-- **mpv**: `winget upgrade -e --id shinchiro.mpv` (or portable builds from [https://mpv.io/installation/](https://mpv.io/installation/)).
+System diagnostic utilities (`nvidia-smi`, `lspci`, `vainfo`, `tar`, `notify-send`, `xdg-open`, `pkexec`, `secret-tool`) are resolved separately through `SystemUtilityResolver`, which explicitly rejects all managed media application names. Child processes receive a controlled private-only `PATH` (`ManagedToolRegistry.ConfigureChildProcessEnvironment`) so system-installed media tools are never invoked accidentally.
+
+## Administrator Startup & Permissions
+- **Windows**: `src/Isuru.VC.Desktop/app.manifest` requests standard UAC elevation (`requireAdministrator`, never bypassing UAC). Private media tools remain isolated under the user's app-data directory with controlled per-process `PATH`s. Security note: always-elevated startup increases blast radius if untrusted files/plugins were executed, which is mitigated by HTTPS-only approved hosts, SHA-256 verification, zip-slip/symlink/executable rejection, and disabling `mpv` file-delete shortcuts.
+- **Linux**: Never launch the Avalonia GUI under `sudo`. Run in your normal desktop user session so config and private tool files remain owned by your user. Use `05 Tools & Plugins → GPU Diagnostics` to check `/dev/dri/renderD*` permissions (`sudo usermod -aG render,video $USER`, never `chmod 777`).
 
 ## Managed `mpv` Plugins (`uosc` & `thumbfast`)
 Managed inside **05 Tools & Plugins** with:

@@ -51,7 +51,7 @@ public sealed class FfmpegRollbackService
         manifest.ActiveBuildId = prev.BuildId;
         manifest.PreviousBuildId = oldActive;
         manifest.PreferSystemFfmpeg = false;
-        manifest.UpdateMode = manifest.UpdateMode == FfmpegUpdateMode.CustomInstallation ? FfmpegUpdateMode.SmartCompatible : manifest.UpdateMode;
+        manifest.UpdateMode = manifest.UpdateMode == FfmpegUpdateMode.CustomPrivateImport ? FfmpegUpdateMode.SmartCompatible : manifest.UpdateMode;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "Rollback", prev.BuildId, prev.ShortVersion, prev.InstallSource, true, $"Restored previous managed FFmpeg build {prev.BuildId}."));
         manifest.Save(installService.AppDataDir);
 
@@ -61,54 +61,113 @@ public sealed class FfmpegRollbackService
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Restored previous working FFmpeg build ({prev.ShortVersion}).", active, null, null);
     }
 
-    public async Task<FfmpegUpdateResult> SwitchToSystemFfmpegAsync(CancellationToken token = default)
+    /// <summary>
+    /// Validates and imports a user-selected custom FFmpeg + FFprobe folder into the private
+    /// IsuruVC/tools/ffmpeg/installations/ store so the app never references external system binaries directly.
+    /// </summary>
+    public async Task<FfmpegUpdateResult> ImportCustomDirectoryAsync(
+        string directory,
+        bool runFullSyntheticValidation = false,
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
     {
-        using var lease = opLock.AcquireUpdateLease("Switch to system FFmpeg");
-        var manifest = installService.LoadManifest();
-        manifest.PreferSystemFfmpeg = true;
-        manifest.UpdateMode = FfmpegUpdateMode.SystemManaged;
-        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "UseSystem", "system", "system", "System / PATH", true, "Switched to system-managed FFmpeg."));
-        manifest.Save(installService.AppDataDir);
-
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-        if (active == null || !active.IsValidPair)
-            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, active?.ValidationError ?? "No valid system FFmpeg + FFprobe pair found on PATH.", active, null, null);
-
-        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to system FFmpeg {active.ShortVersion} ({active.InstallSource}).", active, null, null);
-    }
-
-    public async Task<FfmpegUpdateResult> SelectCustomDirectoryAsync(string directory, CancellationToken token = default)
-    {
-        using var lease = opLock.AcquireUpdateLease("Select custom FFmpeg installation");
+        using var lease = opLock.AcquireUpdateLease("Import custom private FFmpeg installation");
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
             return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "Selected FFmpeg folder does not exist.", installService.GetCachedActive(), null, null);
 
         var exeName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
         var probeName = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-        var ff = Path.Combine(directory, exeName);
-        var fp = Path.Combine(directory, probeName);
-        if (!File.Exists(ff) && Directory.Exists(Path.Combine(directory, "bin")))
+        var sourceDir = Path.GetFullPath(directory);
+        var ff = Path.Combine(sourceDir, exeName);
+        var fp = Path.Combine(sourceDir, probeName);
+        if (!File.Exists(ff) && Directory.Exists(Path.Combine(sourceDir, "bin")))
         {
-            ff = Path.Combine(directory, "bin", exeName);
-            fp = Path.Combine(directory, "bin", probeName);
-            directory = Path.Combine(directory, "bin");
+            sourceDir = Path.Combine(sourceDir, "bin");
+            ff = Path.Combine(sourceDir, exeName);
+            fp = Path.Combine(sourceDir, probeName);
         }
 
-        var inspected = await FfmpegInstallationService.InspectPairAsync(ff, fp, "Custom installation", false, true, token);
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Validating paired FFmpeg + FFprobe executables…");
+        var inspected = await FfmpegInstallationService.InspectPairAsync(ff, fp, "Private custom import", true, true, token);
         if (!inspected.IsValidPair)
-            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, inspected.ValidationError ?? "Custom folder does not contain a valid matching FFmpeg + FFprobe pair.", installService.GetCachedActive(), null, null);
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, inspected.ValidationError ?? "Selected folder does not contain a valid matching FFmpeg + FFprobe pair.", installService.GetCachedActive(), null, null);
+
+        FfmpegValidationReport? valReport = null;
+        if (runFullSyntheticValidation)
+        {
+            var valSvc = new FfmpegValidationService();
+            valReport = await valSvc.ValidateInstallationAsync(ff, fp, "Private custom import", true, true, onStage, token);
+            if (!valReport.Passed)
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "Custom FFmpeg failed runtime validation: " + string.Join("; ", valReport.FailedChecks), installService.GetCachedActive(), valReport, null);
+        }
+
+        onStage?.Invoke(FfmpegOperationStage.Activating, "Importing validated FFmpeg + FFprobe into private managed store…");
+        var installsRoot = FfmpegInstallationManifest.InstallationsDirectory(installService.AppDataDir);
+        Directory.CreateDirectory(installsRoot);
+        var buildId = $"private-import-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
+        var targetDir = Path.Combine(installsRoot, buildId);
+        Directory.CreateDirectory(targetDir);
+
+        // Copy only ffmpeg, ffprobe, and sibling shared libraries (.dll/.so*) when present in a dedicated portable folder
+        // (Avoid copying the entirety of /usr/bin if a user selects a system folder!)
+        var targetFf = Path.Combine(targetDir, exeName);
+        var targetFp = Path.Combine(targetDir, probeName);
+        File.Copy(ff, targetFf, overwrite: true);
+        File.Copy(fp, targetFp, overwrite: true);
+
+        bool looksLikeSharedSystemBin = sourceDir.Equals("/usr/bin", StringComparison.Ordinal) || sourceDir.Equals("/bin", StringComparison.Ordinal);
+        if (!looksLikeSharedSystemBin)
+        {
+            foreach (var lib in Directory.EnumerateFiles(sourceDir))
+            {
+                var n = Path.GetFileName(lib);
+                if (n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || n.Contains(".so", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Copy(lib, Path.Combine(targetDir, n), overwrite: true); } catch { }
+                }
+            }
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (var p in new[] { targetFf, targetFp })
+            {
+                try
+                {
+                    File.SetUnixFileMode(p,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+                }
+                catch { }
+            }
+        }
+
+        var privateInst = (valReport?.Installation ?? inspected) with
+        {
+            BuildId = buildId,
+            FfmpegPath = targetFf,
+            FfprobePath = targetFp,
+            InstallSource = "Application managed (private import)",
+            IsApplicationManaged = true,
+            IsPackageManaged = false,
+            IsCustom = true
+        };
 
         var manifest = installService.LoadManifest();
-        manifest.CustomFfmpegDirectory = Path.GetFullPath(directory);
-        manifest.UpdateMode = FfmpegUpdateMode.CustomInstallation;
+        if (!string.IsNullOrWhiteSpace(manifest.ActiveBuildId) && manifest.ActiveBuildId != buildId)
+            manifest.PreviousBuildId = manifest.ActiveBuildId;
+        manifest.ManagedInstallations.RemoveAll(m => m.BuildId == buildId);
+        manifest.ManagedInstallations.Add(privateInst);
+        manifest.ActiveBuildId = buildId;
         manifest.PreferSystemFfmpeg = false;
-        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SelectCustom", inspected.BuildId, inspected.ShortVersion, "Custom installation", true, $"Selected custom FFmpeg at {directory}."));
+        manifest.UpdateMode = FfmpegUpdateMode.CustomPrivateImport;
+        manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "PrivateImport", buildId, privateInst.ShortVersion, privateInst.InstallSource, true, $"Imported private FFmpeg {privateInst.ShortVersion} into managed store."));
         manifest.Save(installService.AppDataDir);
 
         installService.InvalidateCache();
         var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
-        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Using custom FFmpeg {inspected.ShortVersion} from {directory}.", active, null, null);
+        onStage?.Invoke(FfmpegOperationStage.Completed, $"Imported private FFmpeg {privateInst.ShortVersion}.");
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Imported and activated private FFmpeg {privateInst.ShortVersion}.", active, valReport, null);
     }
 }
 

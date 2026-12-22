@@ -95,8 +95,8 @@ public sealed class FfmpegInstallationService
     }
 
     /// <summary>
-    /// Resolves and validates the active paired FFmpeg + FFprobe installation.
-    /// Order: Custom (if configured) -> Active application-managed -> AppContext tools/ -> System PATH.
+    /// Strictly resolves and validates ONLY the active private application-managed FFmpeg + FFprobe pair.
+    /// NEVER falls back to system PATH, /usr/bin, WinGet, APT, or external system installations.
     /// </summary>
     public async Task<FfmpegInstallation?> ResolveActiveAsync(bool forceRefresh = false, CancellationToken token = default)
     {
@@ -104,68 +104,53 @@ public sealed class FfmpegInstallationService
         {
             lock (cacheLock)
             {
-                if (activeCache != null && activeCache.IsValidPair && File.Exists(activeCache.FfmpegPath) && File.Exists(activeCache.FfprobePath))
+                if (activeCache != null && activeCache.IsValidPair &&
+                    File.Exists(activeCache.FfmpegPath) && File.Exists(activeCache.FfprobePath) &&
+                    Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(activeCache.FfmpegPath, appDataDir))
                     return activeCache;
             }
         }
 
         var manifest = LoadManifest();
-        var candidates = new List<(string Dir, string Source, bool IsManaged, bool IsCustom)>();
 
-        if (!string.IsNullOrWhiteSpace(manifest.CustomFfmpegDirectory) &&
-            manifest.UpdateMode == FfmpegUpdateMode.CustomInstallation)
-        {
-            candidates.Add((manifest.CustomFfmpegDirectory, "Custom installation", false, true));
-        }
-
-        if (!manifest.PreferSystemFfmpeg && !string.IsNullOrWhiteSpace(manifest.ActiveBuildId))
+        // Resolve strictly from private application-managed installations inside IsuruVC/tools/ffmpeg/installations/
+        if (!string.IsNullOrWhiteSpace(manifest.ActiveBuildId))
         {
             var active = manifest.ManagedInstallations.FirstOrDefault(m => m.BuildId == manifest.ActiveBuildId);
-            if (active != null && Directory.Exists(active.DirectoryPath))
-                candidates.Add((active.DirectoryPath, active.InstallSource, true, false));
-        }
-
-        // Bundled portable tools next to application executable (NEVER Environment.CurrentDirectory!)
-        var baseTools = Path.Combine(AppContext.BaseDirectory, "tools");
-        if (Directory.Exists(baseTools))
-            candidates.Add((baseTools, "Bundled tools/", false, false));
-
-        // Trusted PATH & standard install directories
-        foreach (var dir in GetTrustedSearchDirectories())
-            candidates.Add((dir, "System / PATH", false, false));
-
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        FfmpegInstallation? firstInvalid = null;
-
-        foreach (var (dir, source, isManaged, isCustom) in candidates)
-        {
-            if (string.IsNullOrWhiteSpace(dir)) continue;
-            string fullDir;
-            try { fullDir = Path.GetFullPath(dir.Trim('"')); }
-            catch { continue; }
-            if (!seen.Add(fullDir) || !Directory.Exists(fullDir)) continue;
-
-            var ffmpegExe = Path.Combine(fullDir, ExeName("ffmpeg"));
-            var ffprobeExe = Path.Combine(fullDir, ExeName("ffprobe"));
-            if (!File.Exists(ffmpegExe) && !File.Exists(ffprobeExe)) continue;
-
-            var inspected = await InspectPairAsync(ffmpegExe, ffprobeExe, source, isManaged, isCustom, token);
-            if (inspected.IsValidPair)
+            if (active != null &&
+                Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(active.FfmpegPath, appDataDir) &&
+                Isuru.VC.Core.Dependencies.ManagedToolRegistry.IsInsideRoot(active.FfprobePath, appDataDir))
             {
+                var inspected = await InspectPairAsync(active.FfmpegPath, active.FfprobePath, active.InstallSource, true, active.IsCustom, token);
+                inspected = inspected with { BuildId = active.BuildId, Channel = active.Channel, VerifiedWorkingEncoders = active.VerifiedWorkingEncoders };
                 lock (cacheLock) activeCache = inspected;
-                Tools.SetActiveFfmpegInstallation(inspected);
+                Tools.SetActiveFfmpegInstallation(inspected.IsValidPair ? inspected : null);
                 return inspected;
             }
-            firstInvalid ??= inspected;
         }
 
-        lock (cacheLock) activeCache = firstInvalid;
-        if (firstInvalid != null && firstInvalid.IsValidPair)
-            Tools.SetActiveFfmpegInstallation(firstInvalid);
-        else
-            Tools.SetActiveFfmpegInstallation(null);
+        // Check if any valid private installation exists in IsuruVC/tools/ffmpeg/installations/ even if ActiveBuildId was empty
+        var installsDir = FfmpegInstallationManifest.InstallationsDirectory(appDataDir);
+        if (Directory.Exists(installsDir))
+        {
+            foreach (var dir in Directory.EnumerateDirectories(installsDir).OrderByDescending(Directory.GetCreationTimeUtc))
+            {
+                var ff = Path.Combine(dir, ExeName("ffmpeg"));
+                var fp = Path.Combine(dir, ExeName("ffprobe"));
+                if (!File.Exists(ff) || !File.Exists(fp)) continue;
+                var inspected = await InspectPairAsync(ff, fp, "Application managed (private)", true, false, token);
+                if (inspected.IsValidPair)
+                {
+                    lock (cacheLock) activeCache = inspected;
+                    Tools.SetActiveFfmpegInstallation(inspected);
+                    return inspected;
+                }
+            }
+        }
 
-        return firstInvalid;
+        lock (cacheLock) activeCache = null;
+        Tools.SetActiveFfmpegInstallation(null);
+        return null;
     }
 
     /// <summary>

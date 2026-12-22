@@ -20,17 +20,29 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject, IDisposabl
     public ObservableCollection<GpuDeviceInfo> DetectedGpus { get; } = [];
     public ObservableCollection<EncoderCapability> Capabilities { get; } = [];
 
-    [ObservableProperty] private EncoderCapability? selectedCapability;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedDiagnosticReport), nameof(SelectedFfmpegCommand))]
+    private EncoderCapability? selectedCapability;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanScan))]
     private bool isScanning;
     [ObservableProperty] private string summaryText = "Detecting graphics hardware and probing encoders…";
     [ObservableProperty] private string recommendedText = "Detecting…";
     [ObservableProperty] private string ffmpegInfo = "";
+    [ObservableProperty] private string privilegeStatusText = "";
+    [ObservableProperty] private string drmPermissionText = "";
 
     public bool CanScan => !IsScanning;
     public HardwareProbeReport? LatestReport { get; private set; }
     public long ActiveScanGeneration => Interlocked.Read(ref scanGeneration);
+
+    public string SelectedFfmpegCommand => SelectedCapability?.LastDiagnostic?.FormatCopyableCommand()
+        ?? "Select an encoder in the table above to inspect its exact FFmpeg probe command.";
+
+    public string SelectedDiagnosticReport => SelectedCapability?.LastDiagnostic?.FormatDiagnosticReport()
+        ?? (SelectedCapability == null
+            ? "Select an encoder above to view legacy vs compatible arguments, exit code, and failure classification."
+            : $"Encoder: {SelectedCapability.EncoderId} | Status: {SelectedCapability.StatusDisplay} | Device: {SelectedCapability.DeviceName} | Bit depths: {SelectedCapability.BitDepthSummary}\nReason: {SelectedCapability.FailureReason ?? "Verified and ready"}\nCorrective Action: {SelectedCapability.CorrectiveAction ?? "None required"}");
 
     public event Action<HardwareProbeReport>? ReportUpdated;
 
@@ -39,6 +51,16 @@ public partial class HardwareDiagnosticsViewModel : ObservableObject, IDisposabl
         this.service = service;
         this.log = log;
         this.setStatus = setStatus;
+        RefreshPrivilegeDiagnostics();
+    }
+
+    public void RefreshPrivilegeDiagnostics()
+    {
+        var priv = Isuru.VC.Core.Dependencies.PrivilegeDiagnosticsService.Inspect();
+        PrivilegeStatusText = priv.PrivilegeSummary;
+        DrmPermissionText = string.IsNullOrWhiteSpace(priv.SafeRepairCommand)
+            ? priv.DrmPermissionSummary
+            : $"{priv.DrmPermissionSummary} — Repair: {priv.SafeRepairCommand}";
     }
 
     public async Task ScanAsync(bool forceRefresh)

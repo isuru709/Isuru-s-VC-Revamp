@@ -37,6 +37,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly FfmpegRollbackService ffmpegRollbackService;
     private readonly MpvConfigurationService mpvConfig = new();
     private readonly MpvPluginManager mpvPluginManager;
+    private readonly ManagedDependencyInstaller managedInstaller;
     private readonly MpvController mpvController = new();
     private readonly EncoderCapabilityService capabilityService = new();
     private readonly DependencyUpdateService dependencyService;
@@ -54,6 +55,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private UsableDeviceOption? selectedGpuDevice;
     public bool HasMultipleGpuDevices => AvailableGpuDevices.Count > 1;
+    [ObservableProperty] private int toolsSubTabIndex;
 
     public string[] Formats => EncodingPlan.Formats;
     public Resolution[] Resolutions => EncodingPlan.Resolutions;
@@ -223,14 +225,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public MainViewModel()
     {
         mpvPluginManager = new MpvPluginManager(mpvConfig);
-        dependencyService = new DependencyUpdateService(mpvConfig, mpvPluginManager, null, operationLock);
+        managedInstaller = new ManagedDependencyInstaller(ManagedToolRegistry.Default, mpvConfig, mpvPluginManager, operationLock);
+        dependencyService = new DependencyUpdateService(mpvConfig, mpvPluginManager, null, operationLock, ManagedToolRegistry.Default);
         ffmpegUpdateService = new FfmpegUpdateService(ffmpegInstallService, ffmpegValidationService, operationLock);
         ffmpegRollbackService = new FfmpegRollbackService(ffmpegInstallService, operationLock);
 
         Hardware = new HardwareDiagnosticsViewModel(capabilityService, AddLog, s => Status = s);
         Player = new PlayerViewModel(mpvController, mpvConfig, () => Cookies.Trim(), AddLog, s => Status = s, SaveSettings);
         Subtitles = new SubtitleWorkspaceViewModel(secrets, () => Player, () => LastCompletedDownloadPath, () => Options(), AddLog, s => Status = s, SaveSettings);
-        Plugins = new PluginManagerViewModel(dependencyService, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning || operationLock.HasActiveMediaJobs, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+        Plugins = new PluginManagerViewModel(dependencyService, managedInstaller, mpvPluginManager, mpvConfig, () => Player.IsPlayerRunning || operationLock.HasActiveMediaJobs, () => Player.BuildPlaybackSettings(), () => Player.RefreshUiSummary(), AddLog, s => Status = s);
+        Plugins.RequestOpenFfmpegCompatibility += () =>
+        {
+            SelectedTabIndex = 4; // 05 Tools & Plugins
+            ToolsSubTabIndex = 1; // FFmpeg Compatibility sub-tab
+        };
         FfmpegCompatibility = new FfmpegCompatibilityViewModel(
             ffmpegInstallService, ffmpegDiscoveryService, ffmpegValidationService, ffmpegUpdateService, ffmpegRollbackService,
             async () =>
@@ -271,6 +279,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             if (!string.IsNullOrWhiteSpace(video)) Player.PlayerInput = video;
             SelectedTabIndex = 2; // 03 Player
+        };
+        Subtitles.RequestInstallFfsubsync += () =>
+        {
+            SelectedTabIndex = 4; // 05 Tools & Plugins
+            ToolsSubTabIndex = 0; // Dependencies sub-tab
+            _ = Plugins.InstallOrUpdateFfsubsync();
         };
 
         Files.CollectionChanged += (_, _) =>
@@ -1065,38 +1079,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task Update()
     {
+        // Stage 3: Installs yt-dlp even when completely missing — NEVER calls Tools.Require("yt-dlp") first!
         if (!DownloadEditable) return;
         IsUpdating = true;
-        Status = "Checking yt-dlp updates…";
-        var lines = new List<string>();
         try
         {
-            using var c = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            await new RunningJob().Run(Tools.Require("yt-dlp"), ["--ignore-config", "-U"], null, (l, e) =>
-            {
-                lock (lines) lines.Add(l);
-                Dispatcher.UIThread.Post(() => AddLog(l));
-            }, c.Token);
-
-            var joined = string.Join("\n", lines);
-            if (joined.Contains("up to date", StringComparison.OrdinalIgnoreCase))
-                Status = "yt-dlp is already up to date.";
-            else if (joined.Contains("Updated yt-dlp", StringComparison.OrdinalIgnoreCase))
-                Status = "yt-dlp updated successfully.";
-            else if (joined.Contains("installed yt-dlp with pip", StringComparison.OrdinalIgnoreCase) ||
-                     joined.Contains("package manager", StringComparison.OrdinalIgnoreCase))
-                Status = OperatingSystem.IsLinux()
-                    ? "yt-dlp is package-managed. Update via: pipx upgrade yt-dlp"
-                    : "yt-dlp is package-managed. Update via: winget upgrade -e --id yt-dlp.yt-dlp";
-            else
-                Status = "yt-dlp update command completed. See activity log.";
-        }
-        catch (Exception e)
-        {
-            var hint = OperatingSystem.IsLinux()
-                ? " If installed via pipx/apt, run: pipx upgrade yt-dlp"
-                : " If installed via WinGet, run: winget upgrade -e --id yt-dlp.yt-dlp";
-            Error(e.Message + hint);
+            await Plugins.InstallOrUpdateYtDlp();
         }
         finally
         {
@@ -1111,6 +1099,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         try { downloadCts?.Cancel(); } catch { }
         Hardware.Dispose();
         FfmpegCompatibility.Dispose();
+        Plugins.Dispose();
         Player.Dispose();
     }
 }

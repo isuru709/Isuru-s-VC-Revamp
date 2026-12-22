@@ -34,6 +34,11 @@
         </StackPanel>
 
         <WrapPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <Button Classes="primary"
+                  Content="Update All Tools"
+                  Command="{Binding Plugins.UpdateAllToolsCommand}"
+                  IsEnabled="{Binding Plugins.IsIdle}"
+                  ToolTip.Tip="Install missing or update private yt-dlp, Deno, mpv, Python/ffsubsync, and plugins (excludes FFmpeg &amp; FFprobe)" />
           <Button Classes="header"
                   Content="{Binding ThemeToggleLabel}"
                   Click="Theme_Click"
@@ -41,7 +46,7 @@
           <Button Classes="header"
                   Content="Check tools &amp; GPUs"
                   Command="{Binding RefreshToolsCommand}"
-                  ToolTip.Tip="Verify FFmpeg, FFprobe, GPU encoders, yt-dlp, mpv, Deno, and plugins" />
+                  ToolTip.Tip="Verify private FFmpeg, FFprobe, GPU encoders, yt-dlp, mpv, Deno, and plugins" />
           <Button Classes="header"
                   Content="Website"
                   Click="Website_Click"
@@ -355,38 +360,58 @@
         <views:SubtitleWorkspaceView DataContext="{Binding Subtitles}" />
       </TabItem>
 
-      <!-- TAB 05: TOOLS & PLUGINS -->
+      <!-- TAB 05: TOOLS & PLUGINS (5 Clean Internal Sub-Tabs — No Crowding or Text Overlap) -->
       <TabItem Header="05  Tools &amp; Plugins">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Spacing="12" Margin="0,12,8,6">
-            <views:FfmpegCompatibilityView DataContext="{Binding FfmpegCompatibility}" />
-            <views:HardwareDiagnosticsView DataContext="{Binding Hardware}" />
-            <views:PluginManagerView DataContext="{Binding Plugins}" />
+        <TabControl SelectedIndex="{Binding ToolsSubTabIndex}" Margin="0,8,0,0">
+          <TabItem Header="Dependencies">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <views:DependenciesView DataContext="{Binding Plugins}" Margin="0,10,8,6" />
+            </ScrollViewer>
+          </TabItem>
 
-            <Border Classes="card">
-              <StackPanel Spacing="10">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                  <TextBlock Classes="h2" Text="Activity log &amp; general actions" VerticalAlignment="Center" />
-                  <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <TabItem Header="FFmpeg Compatibility">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <views:FfmpegCompatibilityView DataContext="{Binding FfmpegCompatibility}" Margin="0,10,8,6" />
+            </ScrollViewer>
+          </TabItem>
+
+          <TabItem Header="GPU Diagnostics">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <views:HardwareDiagnosticsView DataContext="{Binding Hardware}" Margin="0,10,8,6" />
+            </ScrollViewer>
+          </TabItem>
+
+          <TabItem Header="mpv Plugins">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <views:PluginManagerView DataContext="{Binding Plugins}" Margin="0,10,8,6" />
+            </ScrollViewer>
+          </TabItem>
+
+          <TabItem Header="Activity &amp; Logs">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <Border Classes="card" Margin="0,10,8,6">
+                <StackPanel Spacing="10">
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="10" LineSpacing="6">
+                    <TextBlock Classes="h2" Text="Activity log &amp; general actions" VerticalAlignment="Center" />
                     <CheckBox Content="Desktop notifications" IsChecked="{Binding DesktopNotifications}" VerticalAlignment="Center" />
-                    <Button Content="Update yt-dlp" Command="{Binding UpdateCommand}" IsEnabled="{Binding DownloadEditable}" />
+                    <Button Content="Install / Update yt-dlp" Command="{Binding UpdateCommand}" IsEnabled="{Binding DownloadEditable}" />
                     <Button Content="Copy log" Click="CopyLog_Click" />
                     <Button Content="Clear log" Command="{Binding ClearLogCommand}" />
                   </WrapPanel>
-                </Grid>
 
-                <TextBox Text="{Binding Log}"
-                         IsReadOnly="True"
-                         AcceptsReturn="True"
-                         TextWrapping="Wrap"
-                         Height="190"
-                         FontFamily="monospace"
-                         FontSize="12"
-                         VerticalContentAlignment="Top" />
-              </StackPanel>
-            </Border>
-          </StackPanel>
-        </ScrollViewer>
+                  <TextBox Text="{Binding Log}"
+                           IsReadOnly="True"
+                           AcceptsReturn="True"
+                           TextWrapping="Wrap"
+                           Height="320"
+                           FontFamily="monospace"
+                           FontSize="12"
+                           VerticalContentAlignment="Top" />
+                </StackPanel>
+              </Border>
+            </ScrollViewer>
+          </TabItem>
+        </TabControl>
       </TabItem>
 
       <!-- TAB 06: HELP -->

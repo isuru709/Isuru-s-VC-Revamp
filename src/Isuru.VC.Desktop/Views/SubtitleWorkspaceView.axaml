@@ -271,7 +271,8 @@
                 </Grid>
                 <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
                   <Button Content="Apply two-point sync" Command="{Binding ApplyTwoPointSyncCommand}" />
-                  <Button Content="Optional audio auto-sync (ffsubsync)" Command="{Binding AutoSyncAudioCommand}" IsEnabled="{Binding IsAutoSyncAvailable}" ToolTip.Tip="Requires optional ffsubsync installation" />
+                  <Button Content="Optional audio auto-sync (ffsubsync)" Command="{Binding AutoSyncAudioCommand}" IsEnabled="{Binding IsAutoSyncAvailable}" ToolTip.Tip="Uses private application-managed ffsubsync" />
+                  <Button Content="Install Missing Dependency (ffsubsync)" Command="{Binding InstallMissingFfsubsyncCommand}" IsVisible="{Binding !IsAutoSyncAvailable}" ToolTip.Tip="Downloads private Python + ffsubsync without touching system Python or FFmpeg" />
                 </WrapPanel>
               </StackPanel>
             </Expander>

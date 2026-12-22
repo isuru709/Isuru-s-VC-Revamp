@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using Isuru.VC.Core.Dependencies;
 using Isuru.VC.Core.Ffmpeg;
 
 namespace Isuru.VC.Core;
@@ -26,68 +27,56 @@ public static class Tools
         }
     }
 
+    /// <summary>
+    /// Strict unified resolver:
+    /// - Managed media applications (ffmpeg, ffprobe, yt-dlp, deno, mpv, python, ffsubsync)
+    ///   are resolved EXCLUSIVELY from the private ManagedToolRegistry (NEVER system PATH).
+    /// - Legitimate OS diagnostic/platform utilities (nvidia-smi, lspci, vainfo, tar, etc.)
+    ///   are resolved through SystemUtilityResolver.
+    /// </summary>
     public static string? Find(string name)
     {
-        // Unified FFmpeg + FFprobe resolution: always honor the validated active paired installation first.
-        if (name.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+        if (ManagedToolRegistry.TryParseManagedTool(name, out var managedTool))
         {
-            var pinned = GetActiveFfmpegInstallation();
-            if (pinned != null && File.Exists(pinned.FfmpegPath))
-                return pinned.FfmpegPath;
-        }
-        else if (name.Equals("ffprobe", StringComparison.OrdinalIgnoreCase))
-        {
-            var pinned = GetActiveFfmpegInstallation();
-            if (pinned != null && File.Exists(pinned.FfprobePath))
-                return pinned.FfprobePath;
-        }
-
-        var exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-
-        // Managed mpv installation directory (if installed via app manager)
-        var managedMpvDir = Path.Combine(AppConstants.DefaultAppDataDirectory(), "tools", "mpv", "active");
-
-        // Never search untrusted Environment.CurrentDirectory directly!
-        var pathDirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Where(d => !string.IsNullOrWhiteSpace(d) && d.Trim() != "." && !string.Equals(d.Trim(), Environment.CurrentDirectory, StringComparison.OrdinalIgnoreCase));
-
-        var searchDirs = new[]
-        {
-            name.Equals("mpv", StringComparison.OrdinalIgnoreCase) ? managedMpvDir : "",
-            Path.Combine(AppContext.BaseDirectory, "tools"),
-            AppContext.BaseDirectory,
-            Path.Combine(home, ".local", "bin"),
-            Path.Combine(home, ".deno", "bin"),
-            Path.Combine(pf, "MPV Player"),
-            Path.Combine(pf, "mpv")
-        }.Concat(pathDirs);
-
-        foreach (var dir in searchDirs)
-        {
-            if (string.IsNullOrWhiteSpace(dir)) continue;
-            try
+            if (managedTool == ManagedMediaTool.Ffmpeg)
             {
-                var p = Path.Combine(dir.Trim('"'), exe);
-                if (File.Exists(p) && FfmpegInstallationService.HasExecutablePermission(p))
-                    return Path.GetFullPath(p);
+                var pinned = GetActiveFfmpegInstallation();
+                if (pinned != null && File.Exists(pinned.FfmpegPath) &&
+                    ManagedToolRegistry.IsInsideRoot(pinned.FfmpegPath, ManagedToolRegistry.Default.AppDataRoot))
+                    return pinned.FfmpegPath;
             }
-            catch (ArgumentException) { }
+            else if (managedTool == ManagedMediaTool.Ffprobe)
+            {
+                var pinned = GetActiveFfmpegInstallation();
+                if (pinned != null && File.Exists(pinned.FfprobePath) &&
+                    ManagedToolRegistry.IsInsideRoot(pinned.FfprobePath, ManagedToolRegistry.Default.AppDataRoot))
+                    return pinned.FfprobePath;
+            }
+
+            return ManagedToolRegistry.Default.FindPrivateExecutable(managedTool);
         }
+
+        if (SystemUtilityResolver.IsAllowedSystemUtility(name))
+            return SystemUtilityResolver.Find(name);
+
         return null;
     }
 
-    public static string Require(string name) =>
-        Find(name) ?? throw new InvalidOperationException($"{name} not found. Run the dependency setup script and restart the application.");
+    public static string Require(string name)
+    {
+        var path = Find(name);
+        if (path != null) return path;
+        if (ManagedToolRegistry.TryParseManagedTool(name, out var tool))
+            throw new InvalidOperationException($"Private {ManagedToolRegistry.DisplayName(tool)} is not installed. Open '05 Tools & Plugins' to install it.");
+        throw new InvalidOperationException($"Required utility '{name}' not found.");
+    }
 
     public static bool IsWebUrl(string value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var u) &&
         (u.Scheme == "http" || u.Scheme == "https") &&
         !string.IsNullOrEmpty(u.Host);
 
-    public static ProcessStartInfo StartInfo(string exe, IEnumerable<string> args, string? cwd = null)
+    public static ProcessStartInfo StartInfo(string exe, IEnumerable<string> args, string? cwd = null, bool applyPrivateChildEnv = false)
     {
         var s = new ProcessStartInfo(exe)
         {
@@ -98,6 +87,11 @@ public static class Tools
         };
         if (cwd != null) s.WorkingDirectory = cwd;
         foreach (var a in args) s.ArgumentList.Add(a);
+
+        // Automatically isolate child-process PATH/env when launching private managed media applications
+        if (applyPrivateChildEnv || ManagedToolRegistry.IsInsideRoot(exe, ManagedToolRegistry.Default.AppDataRoot))
+            ManagedToolRegistry.Default.ConfigureChildProcessEnvironment(s);
+
         return s;
     }
 

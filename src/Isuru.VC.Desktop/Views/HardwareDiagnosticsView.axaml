@@ -4,23 +4,30 @@
   <StackPanel Spacing="12">
     <Border Classes="card">
       <StackPanel Spacing="10">
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-          <StackPanel Spacing="2">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="8">
+          <StackPanel Spacing="2" MinWidth="280">
             <TextBlock Classes="h2" Text="GPU &amp; Hardware Encoder Diagnostics" />
-            <TextBlock Classes="muted" Text="{Binding SummaryText}" />
+            <TextBlock Classes="muted" Text="{Binding SummaryText}" TextWrapping="Wrap" />
           </StackPanel>
-          <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
+          <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
             <Button Classes="primary" Content="Refresh hardware" Command="{Binding RefreshHardwareCommand}" IsEnabled="{Binding CanScan}" />
             <Button Content="Test all encoders" Command="{Binding TestAllEncodersCommand}" IsEnabled="{Binding CanScan}" />
             <Button Content="Test selected" Command="{Binding TestSelectedEncoderCommand}" IsEnabled="{Binding CanScan}" />
-            <Button Content="Copy report" Click="CopyReport_Click" />
+            <Button Content="Copy full report" Click="CopyReport_Click" />
           </WrapPanel>
-        </Grid>
+        </WrapPanel>
 
-        <Border Classes="subtle">
+        <!-- Summary + Privilege / DRM Permission Diagnostics -->
+        <Border Classes="subtle" Padding="10,8">
           <StackPanel Spacing="4">
-            <TextBlock Text="{Binding RecommendedText}" FontWeight="SemiBold" />
-            <TextBlock Text="{Binding FfmpegInfo}" Classes="muted" FontSize="12" />
+            <TextBlock Text="{Binding RecommendedText}" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding FfmpegInfo}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+            <TextBlock Classes="muted" FontSize="11.5" TextWrapping="Wrap">
+              <Run FontWeight="SemiBold" Text="Privileges: " /><Run Text="{Binding PrivilegeStatusText}" />
+            </TextBlock>
+            <TextBlock Classes="muted" FontSize="11.5" TextWrapping="Wrap">
+              <Run FontWeight="SemiBold" Text="GPU Permissions: " /><Run Text="{Binding DrmPermissionText}" />
+            </TextBlock>
           </StackPanel>
         </Border>
 
@@ -33,13 +40,13 @@
           </ItemsControl.ItemsPanel>
           <ItemsControl.ItemTemplate>
             <DataTemplate>
-              <Border Classes="subtle" Padding="10,7">
+              <Border Classes="subtle" Padding="10,7" MaxWidth="460">
                 <StackPanel Spacing="2">
-                  <StackPanel Orientation="Horizontal" Spacing="6">
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="6">
                     <TextBlock Text="{Binding Vendor}" FontWeight="Bold" />
-                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" MaxWidth="360" />
-                  </StackPanel>
-                  <TextBlock Classes="muted" FontSize="11.5">
+                    <TextBlock Text="{Binding Name}" TextWrapping="Wrap" />
+                  </WrapPanel>
+                  <TextBlock Classes="muted" FontSize="11.5" TextWrapping="Wrap">
                     <Run Text="Node: " /><Run Text="{Binding RenderNode, TargetNullValue='N/A'}" />
                     <Run Text="  •  PCI: " /><Run Text="{Binding PciId, TargetNullValue='N/A'}" />
                     <Run Text="  •  Driver: " /><Run Text="{Binding DriverHint, TargetNullValue='N/A'}" />
@@ -60,21 +67,38 @@
                  CornerRadius="8">
           <ListBox.ItemTemplate>
             <DataTemplate>
-              <Grid ColumnDefinitions="1.6*,1.2*,0.9*,1.6*" ColumnSpacing="10" Margin="2,4">
-                <StackPanel Grid.Column="0" Spacing="1">
-                  <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding EncoderId}" Classes="muted" FontSize="11.5" />
-                </StackPanel>
-                <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding StatusDisplay}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding DeviceName}" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-                <TextBlock Grid.Column="2" Text="{Binding BitDepthSummary}" VerticalAlignment="Center" FontSize="12" />
-                <TextBlock Grid.Column="3" Text="{Binding FailureReason, TargetNullValue='Ready'}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
-              </Grid>
+              <StackPanel Spacing="3" Margin="4,5">
+                <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="2">
+                  <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding EncoderId}" Classes="muted" FontSize="11.5" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding StatusDisplay}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding BitDepthSummary}" FontSize="11.5" VerticalAlignment="Center" />
+                </WrapPanel>
+                <TextBlock Classes="muted" FontSize="11.5" TextWrapping="Wrap">
+                  <Run FontWeight="SemiBold" Text="Device: " /><Run Text="{Binding DeviceName}" />
+                  <Run Text="  •  " /><Run Text="{Binding FailureReason, TargetNullValue='Verified and ready'}" />
+                </TextBlock>
+              </StackPanel>
             </DataTemplate>
           </ListBox.ItemTemplate>
         </ListBox>
+
+        <!-- Stage 6.6: Advanced Encoder Command Diagnostics Panel -->
+        <Expander Header="Encoder Command Diagnostics (Legacy vs Compatible Arguments)" IsExpanded="False">
+          <StackPanel Spacing="8" Margin="0,8,0,0">
+            <TextBox Text="{Binding SelectedDiagnosticReport}"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     Height="130"
+                     FontFamily="monospace"
+                     FontSize="11.5" />
+            <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+              <Button Content="Copy FFmpeg Command" Click="CopyCommand_Click" />
+              <Button Content="Copy Diagnostic Report" Click="CopySelectedDiag_Click" />
+            </WrapPanel>
+          </StackPanel>
+        </Expander>
       </StackPanel>
     </Border>
   </StackPanel>

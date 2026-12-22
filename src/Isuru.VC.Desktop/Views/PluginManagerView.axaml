@@ -3,49 +3,26 @@
              x:Class="Isuru.VC.Desktop.Views.PluginManagerView">
   <StackPanel Spacing="12">
     <Border Classes="card">
-      <StackPanel Spacing="10">
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-          <StackPanel Spacing="2">
-            <TextBlock Classes="h2" Text="Dependencies &amp; Managed Plugins" />
-            <TextBlock Classes="muted" Text="{Binding StatusMessage}" />
+      <StackPanel Spacing="12">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="8">
+          <StackPanel Spacing="2" MinWidth="280">
+            <TextBlock Classes="h2" Text="Managed mpv Plugins &amp; Configuration" />
+            <TextBlock Classes="muted" Text="Private mpv-config directory keeps your personal ~/.config/mpv or %APPDATA%\mpv untouched." TextWrapping="Wrap" />
           </StackPanel>
-          <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
-            <Button Classes="primary" Content="Check versions" Command="{Binding RefreshDependenciesCommand}" IsEnabled="{Binding IsIdle}" />
-            <Button Content="Check mpv update" Command="{Binding CheckMpvUpdateCommand}" IsEnabled="{Binding IsIdle}" />
-            <Button Content="Open mpv config" Command="{Binding OpenConfigFolderCommand}" />
-            <Button Content="Restore defaults" Command="{Binding RestoreDefaultMpvConfigCommand}" />
+          <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
+            <Button Content="Open mpv config folder" Command="{Binding OpenConfigFolderCommand}" />
+            <Button Content="Restore default config" Command="{Binding RestoreDefaultMpvConfigCommand}" />
           </WrapPanel>
-        </Grid>
+        </WrapPanel>
 
-        <!-- Installed tools table -->
-        <ListBox ItemsSource="{Binding Dependencies}"
-                 MaxHeight="220"
-                 Background="{DynamicResource SurfaceSubtleBrush}"
-                 BorderBrush="{DynamicResource CardBorderBrush}"
-                 BorderThickness="1"
-                 CornerRadius="8">
-          <ListBox.ItemTemplate>
-            <DataTemplate>
-              <Grid ColumnDefinitions="1.1*,1.5*,1*,1.6*" ColumnSpacing="10" Margin="2,4">
-                <StackPanel Grid.Column="0">
-                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding InstallSource}" Classes="muted" FontSize="11.5" />
-                </StackPanel>
-                <TextBlock Grid.Column="1" Text="{Binding Version}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Location}" />
-                <TextBlock Grid.Column="2" Text="{Binding StatusText}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
-                <TextBlock Grid.Column="3" Text="{Binding UpdateGuidance}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
-              </Grid>
-            </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
-
-        <!-- Managed mpv Plugins -->
-        <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
-          <Border Grid.Column="0" Classes="subtle" Padding="12">
+        <!-- Responsive Managed mpv Plugin Cards -->
+        <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="12">
+          <Border Classes="subtle" Padding="14" MinWidth="320" MaxWidth="540">
             <StackPanel Spacing="8">
               <TextBlock Text="uosc — Modern mpv Interface" FontWeight="SemiBold" FontSize="14" />
-              <TextBlock Text="{Binding UoscStatus}" Classes="muted" />
-              <TextBlock Classes="muted" FontSize="11.5" Text="Adds modern timeline, searchable track menus, playback speed controls, and OpenSubtitles download menu (Alt+S). Automatically falls back to built-in OSC if disabled." />
+              <TextBlock Text="{Binding UoscStatus}" Classes="muted" TextWrapping="Wrap" />
+              <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Text="Adds modern timeline, searchable track menus, playback speed controls, and OpenSubtitles menu (Alt+S). Automatically falls back to built-in OSC if disabled." />
               <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
                 <Button Classes="primary" Content="Install / Update uosc" Command="{Binding InstallOrUpdateUoscCommand}" IsEnabled="{Binding IsIdle}" />
                 <Button Content="Enable / Disable" Command="{Binding ToggleUoscEnabledCommand}" IsEnabled="{Binding IsUoscInstalled}" />
@@ -54,11 +31,12 @@
             </StackPanel>
           </Border>
 
-          <Border Grid.Column="1" Classes="subtle" Padding="12">
+          <Border Classes="subtle" Padding="14" MinWidth="320" MaxWidth="540">
             <StackPanel Spacing="8">
               <TextBlock Text="thumbfast — Timeline Thumbnails (Optional)" FontWeight="SemiBold" FontSize="14" />
-              <TextBlock Text="{Binding ThumbfastStatus}" Classes="muted" />
-              <TextBlock Classes="muted" FontSize="11.5" Text="Lightweight on-demand seekbar preview thumbnails integrated seamlessly with uosc. Can be disabled anytime for lowest resource usage." />
+              <TextBlock Text="{Binding ThumbfastStatus}" Classes="muted" TextWrapping="Wrap" />
+              <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Text="Lightweight on-demand seekbar preview thumbnails integrated seamlessly with uosc. Preserves your disabled preference across updates." />
               <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
                 <Button Classes="primary" Content="Install / Update thumbfast" Command="{Binding InstallOrUpdateThumbfastCommand}" IsEnabled="{Binding IsIdle}" />
                 <Button Content="Enable / Disable" Command="{Binding ToggleThumbfastEnabledCommand}" IsEnabled="{Binding IsThumbfastInstalled}" />
@@ -66,7 +44,7 @@
               </WrapPanel>
             </StackPanel>
           </Border>
-        </Grid>
+        </WrapPanel>
       </StackPanel>
     </Border>
   </StackPanel>

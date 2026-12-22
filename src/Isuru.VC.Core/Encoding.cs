@@ -4,6 +4,48 @@ namespace Isuru.VC.Core;
 
 public enum Mode { Compress, Quality, Fast }
 
+public enum EncodingProfileMode
+{
+    LegacyOriginal,
+    LegacyCompatible,
+    ModernOptimized,
+    CustomAdvanced
+}
+
+public sealed record EncoderCommandDiagnostic(
+    string FfmpegPath,
+    string FfmpegVersion,
+    string SelectedGpu,
+    string EncoderId,
+    EncodingProfileMode ProfileMode,
+    string LegacyOriginalArgs,
+    string ResolvedCompatibleArgs,
+    string ActualArgsUsed,
+    int ExitCode,
+    string Stderr,
+    string Classification)
+{
+    public string FormatCopyableCommand()
+        => $"\"{FfmpegPath}\" {Tools.SanitizeLogLine(ActualArgsUsed)}";
+
+    public string FormatDiagnosticReport()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"=== {AppConstants.AppName} — Encoder Command Diagnostics ===");
+        sb.AppendLine($"FFmpeg Path     : {FfmpegPath}");
+        sb.AppendLine($"FFmpeg Version  : {FfmpegVersion}");
+        sb.AppendLine($"Selected GPU    : {SelectedGpu}");
+        sb.AppendLine($"Encoder         : {EncoderId} ({ProfileMode})");
+        sb.AppendLine($"Classification  : {Classification} (exit {ExitCode})");
+        sb.AppendLine($"Legacy Original : {Tools.SanitizeLogLine(LegacyOriginalArgs)}");
+        sb.AppendLine($"Resolved Compat : {Tools.SanitizeLogLine(ResolvedCompatibleArgs)}");
+        sb.AppendLine($"Actual Command  : {FormatCopyableCommand()}");
+        if (!string.IsNullOrWhiteSpace(Stderr))
+            sb.AppendLine($"FFmpeg Stderr   : {Tools.SanitizeLogLine(Stderr)}");
+        return sb.ToString();
+    }
+}
+
 public sealed record Encoder(string Label, string Id, string Family)
 {
     public override string ToString() => Label;
@@ -50,7 +92,8 @@ public sealed record ConversionOptions(
     string? VaapiDevice = null,
     BurnInStyle? SubtitleStyle = null,
     int? BitDepth = null,
-    string? HardwareDeviceId = null)
+    string? HardwareDeviceId = null,
+    EncodingProfileMode ProfileMode = EncodingProfileMode.LegacyCompatible)
 {
     public int ResolvedBitDepth => BitDepth ?? (HighBitDepth ? 10 : 8);
 }
@@ -123,19 +166,94 @@ public static class EncodingPlan
 
     public static string[] BuildHardwareDeviceProbeArgs(Encoder e, string? hardwareDeviceId)
     {
-        if (string.IsNullOrWhiteSpace(hardwareDeviceId)) return [];
+        if (string.IsNullOrWhiteSpace(hardwareDeviceId) || hardwareDeviceId.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            return [];
         // NVENC supports explicit -gpu <index> selection in FFmpeg.
+        // AMF and QSV rely on automatic runtime selection unless explicit hwaccel_device is verified.
         if (e.Family == "nvenc" && int.TryParse(hardwareDeviceId, out var gpuIdx) && gpuIdx >= 0)
             return ["-gpu", gpuIdx.ToString()];
         return [];
     }
 
-    public static string[] Preset(Encoder e, Mode m, bool highBit = false)
-        => Preset(e, m, highBit ? 10 : 8);
-
-    // Original MainWindow.xaml.vb lines 623-782, with verified FFmpeg rate-control and pixel format options.
-    public static string[] Preset(Encoder e, Mode m, int bitDepth)
+    /// <summary>
+    /// Minimal encoder initialization arguments with NO preset/rate-control flags.
+    /// Used in Stage 7 Level 2/3 probing to separate hardware initialization from preset incompatibilities.
+    /// </summary>
+    public static string[] MinimalInitArgs(Encoder e, string? vaapiDevice = null, string? hardwareDeviceId = null)
     {
+        if (e.Family == "vaapi")
+        {
+            return
+            [
+                "-hide_banner", "-v", "error",
+                "-vaapi_device", vaapiDevice ?? "",
+                "-f", "lavfi", "-i", "color=size=320x240:rate=25",
+                "-frames:v", "2",
+                "-vf", "format=nv12,hwupload",
+                "-c:v", e.Id,
+                "-f", "null", "-"
+            ];
+        }
+
+        var extraDev = BuildHardwareDeviceProbeArgs(e, hardwareDeviceId);
+        var safePix = e.Family == "qsv" ? "nv12" : e.Id == "libvvenc" ? "yuv420p10le" : "yuv420p";
+        return
+        [
+            "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "color=size=320x240:rate=25",
+            "-frames:v", "2",
+            "-c:v", e.Id,
+            "-pix_fmt", safePix,
+            ..extraDev,
+            "-f", "null", "-"
+        ];
+    }
+
+    /// <summary>
+    /// Immutable verbatim parameter definitions from legacy Isuru-s-VC MainWindow.xaml.vb lines 623-782.
+    /// Preserved intact for exact comparison, LegacyOriginal mode, and command diagnostics.
+    /// </summary>
+    public static string[] LegacyOriginalPreset(Encoder e, Mode m, bool gpu10Bit = false)
+    {
+        var i = m == Mode.Compress ? 0 : m == Mode.Fast ? 1 : 2;
+        string Pick(params string[] x) => x[i];
+        var id = e.Id;
+        var gpuPix = m == Mode.Compress ? "yuv420p" : (gpu10Bit ? "p010le" : "yuv420p");
+
+        if (e.Family == "vaapi")
+            return Preset(e, m, gpu10Bit ? 10 : 8, EncodingProfileMode.LegacyCompatible);
+
+        string s = id switch
+        {
+            "hevc_qsv" => Pick($"-preset veryslow -global_quality 27 -b:v 0 -pix_fmt yuv420p", $"-preset veryfast -global_quality 27 -b:v 0 -pix_fmt {gpuPix}", $"-preset slower -global_quality 22 -b:v 0 -pix_fmt {gpuPix}"),
+            "av1_qsv" => Pick($"-preset veryslow -global_quality 30 -b:v 0 -pix_fmt yuv420p", $"-preset veryfast -global_quality 27 -b:v 0 -pix_fmt {gpuPix}", $"-preset slower -global_quality 23 -b:v 0 -pix_fmt {gpuPix}"),
+            "h264_qsv" => Pick("-preset veryslow -global_quality 27 -b:v 0 -pix_fmt yuv420p", "-preset veryfast -global_quality 27 -b:v 0 -pix_fmt nv12", "-preset slower -global_quality 22 -b:v 0 -pix_fmt nv12"),
+            "hevc_nvenc" => Pick("-preset p7 -rc:v vbr_hq -cq 27 -pix_fmt yuv420p", $"-preset p3 -rc:v vbr -cq 26 -pix_fmt {gpuPix}", $"-preset p7 -rc:v vbr_hq -cq 22 -pix_fmt {gpuPix}"),
+            "h264_nvenc" => Pick("-preset p7 -rc:v vbr_hq -cq 27 -pix_fmt yuv420p", "-preset p3 -rc:v vbr -cq 26 -pix_fmt yuv420p", "-preset p7 -rc:v vbr_hq -cq 21 -pix_fmt yuv420p"),
+            "av1_nvenc" => Pick("-preset p7 -rc:v vbr_hq -cq 30 -pix_fmt yuv420p", $"-preset p3 -rc:v vbr -cq 27 -pix_fmt {gpuPix}", $"-preset p7 -rc:v vbr_hq -cq 23 -pix_fmt {gpuPix}"),
+            "hevc_amf" => Pick("-quality quality -qp_i 27 -qp_p 28 -qp_b 30 -pix_fmt yuv420p", $"-quality speed -qp_i 27 -qp_p 28 -qp_b 29 -pix_fmt {gpuPix}", $"-quality quality -qp_i 22 -qp_p 24 -qp_b 25 -pix_fmt {gpuPix}"),
+            "h264_amf" => Pick("-quality quality -qp_i 26 -qp_p 26 -qp_b 28 -pix_fmt yuv420p", "-quality speed -qp_i 27 -qp_p 28 -qp_b 29 -pix_fmt yuv420p", "-quality quality -qp_i 22 -qp_p 22 -qp_b 23 -pix_fmt yuv420p"),
+            "av1_amf" => Pick("-quality quality -qp_i 28 -qp_p 29 -qp_b 30 -pix_fmt yuv420p", $"-quality speed -qp_i 28 -qp_p 29 -qp_b 30 -pix_fmt {gpuPix}", $"-quality quality -qp_i 25 -qp_p 26 -qp_b 27 -pix_fmt {gpuPix}"),
+            "libsvtav1" => Pick("-crf 27 -preset 4 -pix_fmt yuv420p10le", "-crf 26 -preset 9 -pix_fmt yuv420p12le", "-crf 22 -preset 3 -pix_fmt yuv420p12le"),
+            "libaom-av1" => Pick("-crf 28 -b:v 0 -cpu-used 4 -row-mt 1 -pix_fmt yuv420p10le", "-crf 27 -b:v 0 -cpu-used 8 -row-mt 1 -pix_fmt yuv420p12le", "-crf 23 -b:v 0 -cpu-used 3 -row-mt 1 -pix_fmt yuv420p12le"),
+            "libvpx-vp9" => Pick("-crf 27 -b:v 0 -pix_fmt yuv420p", "-crf 25 -b:v 0 -pix_fmt yuv420p10le -speed 8", "-crf 21 -b:v 0 -pix_fmt yuv420p10le -speed 1"),
+            "libx265" => Pick("-preset slow -crf 25 -pix_fmt yuv420p", "-preset fast -crf 25 -pix_fmt yuv420p12le", "-preset slower -crf 23 -pix_fmt yuv420p12le"),
+            "libx264" => Pick("-preset slow -crf 24 -pix_fmt yuv420p", "-preset veryfast -crf 24 -pix_fmt yuv420p", "-preset slower -crf 22 -pix_fmt yuv420p"),
+            "libvvenc" => Pick("-qp 27 -preset fast -pix_fmt yuv420p10le", "-qp 25 -preset faster -pix_fmt yuv420p10le", "-qp 25 -preset medium -pix_fmt yuv420p10le"),
+            "libxvid" => Pick("-q:v 3 -bf 1 -g 250 -pix_fmt yuv420p", "-q:v 5 -bf 0 -g 240 -pix_fmt yuv420p", "-q:v 2 -bf 2 -g 250 -pix_fmt yuv420p"),
+            _ => throw new ArgumentException($"Unknown encoder: {id}")
+        };
+        return ["-c:v", id, ..s.Split(' ', StringSplitOptions.RemoveEmptyEntries)];
+    }
+
+    public static string[] Preset(Encoder e, Mode m, bool highBit = false)
+        => Preset(e, m, highBit ? 10 : 8, EncodingProfileMode.LegacyCompatible);
+
+    public static string[] Preset(Encoder e, Mode m, int bitDepth, EncodingProfileMode profileMode = EncodingProfileMode.LegacyCompatible)
+    {
+        if (profileMode == EncodingProfileMode.LegacyOriginal)
+            return LegacyOriginalPreset(e, m, bitDepth >= 10);
+
         bool highBit = bitDepth >= 10;
         bool is12Bit = bitDepth >= 12 && Supports12Bit(e);
         var i = m == Mode.Compress ? 0 : m == Mode.Fast ? 1 : 2;
@@ -150,6 +268,8 @@ public static class EncodingPlan
             return ["-c:v", id, "-rc_mode", "CQP", "-qp", qp];
         }
 
+        // LegacyCompatible preserves all legacy CRF/CQ/QP/preset/QSV -b:v 0 quality intent while resolving
+        // documented FFmpeg incompatibilities (av1_nvenc vbr_hq, hevc_amf/av1_amf -qp_b, vp9 -speed, svtav1 12-bit).
         string s = id switch
         {
             "libx264" => Pick("-preset slow -crf 24", "-preset veryfast -crf 24", "-preset slower -crf 22"),
@@ -159,11 +279,12 @@ public static class EncodingPlan
             "libvpx-vp9" => Pick("-crf 27 -b:v 0", "-crf 25 -b:v 0 -cpu-used 8", "-crf 21 -b:v 0 -cpu-used 1"),
             "libvvenc" => Pick("-qp 27 -preset fast", "-qp 25 -preset faster", "-qp 25 -preset medium"),
             "libxvid" => Pick("-q:v 3 -bf 1 -g 250", "-q:v 5 -bf 0 -g 240", "-q:v 2 -bf 2 -g 250"),
+            // Preserves legacy QSV -b:v 0 (consistent with original MainWindow.xaml.vb lines 623-782)
             _ when e.Family == "qsv" =>
-                $"-preset {Pick("veryslow", "veryfast", "slower")} -global_quality {(av1 ? Pick("30", "27", "23") : Pick("27", "27", "22"))}",
+                $"-preset {Pick("veryslow", "veryfast", "slower")} -global_quality {(av1 ? Pick("30", "27", "23") : Pick("27", "27", "22"))} -b:v 0",
             _ when e.Family == "nvenc" =>
                 $"-preset {Pick("p7", "p3", "p7")} -rc vbr -cq {(av1 ? Pick("30", "27", "23") : h264 ? Pick("27", "26", "21") : Pick("27", "26", "22"))} -b:v 0",
-            // FFmpeg hevc_amf does not define -qp_b (only h264_amf does in FFmpeg 6/7/8); omit -qp_b on hevc_amf and av1_amf.
+            // FFmpeg hevc_amf & av1_amf omit unsupported -qp_b; h264_amf preserves -qp_b
             _ when e.Family == "amf" =>
                 $"-quality {Pick("quality", "speed", "quality")} -rc cqp -qp_i {(av1 ? Pick("28", "28", "25") : h264 ? Pick("26", "27", "22") : Pick("27", "27", "22"))} -qp_p {(av1 ? Pick("29", "29", "26") : h264 ? Pick("26", "28", "22") : Pick("28", "28", "24"))}"
                 + (h264 ? $" -qp_b {Pick("28", "29", "23")}" : ""),
@@ -263,10 +384,16 @@ public static class EncodingPlan
                 filters.Add($"format={VaapiUploadFormat(o.Encoder, o.ResolvedBitDepth >= 10)},hwupload");
 
             a.AddRange(["-vf", string.Join(',', filters)]);
-            a.AddRange(Preset(o.Encoder, o.Mode, o.ResolvedBitDepth));
+            a.AddRange(Preset(o.Encoder, o.Mode, o.ResolvedBitDepth, o.ProfileMode));
             a.AddRange(BuildHardwareDeviceProbeArgs(o.Encoder, o.HardwareDeviceId));
+            // Legacy original AVI used AAC; LegacyCompatible/ModernOptimized retains AAC for MP4/MKV/MOV/FLV and libmp3lame for broad AVI compatibility unless LegacyOriginal requested.
+            var audioCodec = o.Format == "webm"
+                ? "libopus"
+                : o.Format == "avi" && o.ProfileMode != EncodingProfileMode.LegacyOriginal
+                    ? "libmp3lame"
+                    : "aac";
             a.AddRange([
-                "-c:a", o.Format == "webm" ? "libopus" : o.Format == "avi" ? "libmp3lame" : "aac",
+                "-c:a", audioCodec,
                 "-b:a", AudioBitrate(o.Mode)
             ]);
             if (o.Format is "mp4" or "mov")

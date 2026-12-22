@@ -10,9 +10,15 @@ public enum EncoderVerificationStatus
     DriverOrRuntimeUnavailable,
     MissingSharedLibrary,
     PermissionDenied,
+    HardwareInitializationFailed,
+    HardwareAvailablePresetIncompatible,
     UnsupportedCodec,
+    UnsupportedRateControlMode,
+    UnsupportedPreset,
     UnsupportedProfile,
+    UnsupportedPixelFormat,
     UnsupportedBitDepth,
+    UnsupportedResolution,
     WrongGpuDevice,
     InvalidEncoderArgument,
     ResourceExhausted,
@@ -75,7 +81,11 @@ public sealed record EncoderCapability(
     string FfmpegVersion,
     bool Supports12Bit = false,
     IReadOnlyList<UsableDeviceOption>? UsableDevices = null,
-    string? CorrectiveAction = null)
+    string? CorrectiveAction = null,
+    bool MinimalInitVerified = false,
+    bool LegacyProfileVerified = false,
+    bool CompatibleProfileVerified = false,
+    EncoderCommandDiagnostic? LastDiagnostic = null)
 {
     public bool IsUsable => Status == EncoderVerificationStatus.Available && (Supports8Bit || Supports10Bit || Supports12Bit);
 
@@ -99,18 +109,24 @@ public sealed record EncoderCapability(
     public string StatusDisplay => Status switch
     {
         EncoderVerificationStatus.Available => string.IsNullOrWhiteSpace(DeviceIdentifier)
-            ? "Available"
-            : $"Available ({Path.GetFileName(DeviceIdentifier)})",
+            ? "Verified and available"
+            : $"Verified ({Path.GetFileName(DeviceIdentifier)})",
         EncoderVerificationStatus.Checking => "Checking…",
-        EncoderVerificationStatus.NotCompiledIntoFfmpeg => "Not compiled into FFmpeg",
-        EncoderVerificationStatus.HardwareNotFound => "Hardware not found",
-        EncoderVerificationStatus.OldDriver => "Driver update required",
-        EncoderVerificationStatus.DriverOrRuntimeUnavailable => "Driver / runtime unavailable",
+        EncoderVerificationStatus.NotCompiledIntoFfmpeg => "Encoder not compiled",
+        EncoderVerificationStatus.HardwareNotFound => "Hardware unavailable",
+        EncoderVerificationStatus.OldDriver => "Driver too old",
+        EncoderVerificationStatus.DriverOrRuntimeUnavailable => "Runtime unavailable",
         EncoderVerificationStatus.MissingSharedLibrary => "Missing shared library",
         EncoderVerificationStatus.PermissionDenied => "Permission denied",
+        EncoderVerificationStatus.HardwareInitializationFailed => "Hardware initialization failed",
+        EncoderVerificationStatus.HardwareAvailablePresetIncompatible => "Hardware available, preset incompatible",
         EncoderVerificationStatus.UnsupportedCodec => "Unsupported codec on device",
+        EncoderVerificationStatus.UnsupportedRateControlMode => "Unsupported rate-control mode",
+        EncoderVerificationStatus.UnsupportedPreset => "Unsupported preset",
         EncoderVerificationStatus.UnsupportedProfile => "Unsupported encoding profile",
+        EncoderVerificationStatus.UnsupportedPixelFormat => "Unsupported pixel format",
         EncoderVerificationStatus.UnsupportedBitDepth => "Unsupported bit depth",
+        EncoderVerificationStatus.UnsupportedResolution => "Unsupported resolution",
         EncoderVerificationStatus.WrongGpuDevice => "Wrong GPU device selected",
         EncoderVerificationStatus.InvalidEncoderArgument => "Invalid encoder argument",
         EncoderVerificationStatus.ResourceExhausted => "GPU session/memory exhausted",

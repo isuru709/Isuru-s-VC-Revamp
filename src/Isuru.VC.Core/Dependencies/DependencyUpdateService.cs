@@ -16,24 +16,31 @@ public sealed record DependencyInfo(
     string? LatestVersion,
     string StatusText,
     bool CanDirectUpdate,
-    string? UpdateGuidance);
+    string? UpdateGuidance,
+    ManagedToolStatus ToolStatus = ManagedToolStatus.Missing,
+    bool HasRollback = false,
+    string PrimaryActionLabel = "Install",
+    bool ManagedByFfmpegCompat = false);
 
 public sealed class DependencyUpdateService
 {
     private readonly MpvConfigurationService mpvConfig;
     private readonly MpvPluginManager pluginManager;
     private readonly DependencyOperationLock opLock;
+    private readonly ManagedToolRegistry registry;
     private readonly HttpClient http;
 
     public DependencyUpdateService(
         MpvConfigurationService mpvConfig,
         MpvPluginManager pluginManager,
         HttpMessageHandler? handler = null,
-        DependencyOperationLock? opLock = null)
+        DependencyOperationLock? opLock = null,
+        ManagedToolRegistry? registry = null)
     {
         this.mpvConfig = mpvConfig;
         this.pluginManager = pluginManager;
         this.opLock = opLock ?? new DependencyOperationLock();
+        this.registry = registry ?? ManagedToolRegistry.Default;
         http = handler != null ? new HttpClient(handler) : new HttpClient();
         http.Timeout = TimeSpan.FromSeconds(20);
         http.DefaultRequestHeaders.Add("User-Agent", AppConstants.UserAgent);
@@ -42,8 +49,15 @@ public sealed class DependencyUpdateService
     public async Task<IReadOnlyList<DependencyInfo>> InspectAllAsync(CancellationToken token = default)
     {
         var list = new List<DependencyInfo>();
-        foreach (var tool in new[] { "ffmpeg", "ffprobe", "yt-dlp", "deno", "mpv", "ffsubsync" })
-            list.Add(await InspectToolAsync(tool, token));
+        foreach (var tool in new[]
+        {
+            ManagedMediaTool.Ffmpeg, ManagedMediaTool.Ffprobe,
+            ManagedMediaTool.YtDlp, ManagedMediaTool.Deno, ManagedMediaTool.Mpv,
+            ManagedMediaTool.Python, ManagedMediaTool.Ffsubsync
+        })
+        {
+            list.Add(await InspectManagedToolAsync(tool, token));
+        }
 
         var manifest = pluginManager.GetManifest();
         list.Add(InspectPlugin(manifest, MpvPluginManager.UoscId, "uosc (mpv Modern UI)", mpvConfig.IsUoscInstalledAndActive()));
@@ -51,42 +65,55 @@ public sealed class DependencyUpdateService
         return list;
     }
 
-    public async Task<DependencyInfo> InspectToolAsync(string toolName, CancellationToken token = default)
+    public async Task<DependencyInfo> InspectManagedToolAsync(ManagedMediaTool tool, CancellationToken token = default)
     {
-        var path = Tools.Find(toolName);
-        var isOptional = toolName == "ffsubsync";
+        var res = await registry.ResolveAndValidateAsync(tool, token);
+        bool isFfmpegPair = tool is ManagedMediaTool.Ffmpeg or ManagedMediaTool.Ffprobe;
+        bool isOptional = tool is ManagedMediaTool.Ffsubsync or ManagedMediaTool.Python;
 
-        if (string.IsNullOrWhiteSpace(path))
+        string statusText = res.Status switch
         {
-            return new DependencyInfo(
-                toolName,
-                toolName == "ffsubsync" ? "ffsubsync (optional auto-sync)" : toolName,
-                false,
-                "Not installed",
-                "Missing",
-                null,
-                null,
-                isOptional ? "Optional" : "Missing",
-                false,
-                BuildGuidance(toolName, "Missing"));
-        }
+            ManagedToolStatus.Installed => "Installed",
+            ManagedToolStatus.Broken => "Broken",
+            ManagedToolStatus.Outdated => "Update available",
+            _ => isOptional ? "Missing (Optional)" : "Missing"
+        };
 
-        var ver = await GetToolVersionAsync(toolName, path, token);
-        var (pkgSource, _) = await FfmpegInstallationService.DetectPackageOwnershipAsync(path, DetectInstallSource(toolName, path), false, false, token);
-        var source = string.IsNullOrWhiteSpace(pkgSource) ? DetectInstallSource(toolName, path) : pkgSource;
-        var canDirectUpdate = toolName == "yt-dlp" && source is "Local tools/" or "Bundled tools/" or "User binary" or "Standalone / PATH";
+        string actionLabel = res.Status switch
+        {
+            ManagedToolStatus.Missing => "Install",
+            ManagedToolStatus.Broken => "Repair",
+            ManagedToolStatus.Outdated => "Update",
+            _ => "Check Update"
+        };
+
+        string guidance = isFfmpegPair
+            ? "Managed exclusively in the FFmpeg Compatibility sub-tab (excluded from Update All)."
+            : res.ErrorMessage ?? "Private application-managed tool (isolated from system PATH).";
 
         return new DependencyInfo(
-            toolName,
-            toolName == "ffsubsync" ? "ffsubsync (optional auto-sync)" : toolName,
-            true,
-            ver,
-            source,
-            path,
+            res.ToolId,
+            res.DisplayName,
+            res.Status == ManagedToolStatus.Installed,
+            res.Version,
+            res.Status == ManagedToolStatus.Missing ? "Not installed" : "Private app-managed",
+            res.ExecutablePath ?? res.InstallDirectory,
             null,
-            "Installed",
-            canDirectUpdate,
-            BuildGuidance(toolName, source));
+            statusText,
+            !isFfmpegPair,
+            guidance,
+            res.Status,
+            res.HasRollback,
+            actionLabel,
+            isFfmpegPair);
+    }
+
+    public Task<DependencyInfo> InspectToolAsync(string toolName, CancellationToken token = default)
+    {
+        if (ManagedToolRegistry.TryParseManagedTool(toolName, out var tool))
+            return InspectManagedToolAsync(tool, token);
+
+        return Task.FromResult(new DependencyInfo(toolName, toolName, false, "Unknown", "Unknown", null, null, "Unknown", false, "Not a managed tool."));
     }
 
     /// <summary>

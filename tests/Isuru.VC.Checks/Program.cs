@@ -145,12 +145,14 @@ try
     Check(loadedSettings.Theme == "Light" && loadedSettings.Format == "mkv" && loadedSettings.EncoderId == "libx265" && loadedSettings.Mode == Mode.Quality && loadedSettings.Fragments == 8, "AppSettings round-trip save/load");
     Check(!rawSettingsJson.Contains("cookie", StringComparison.OrdinalIgnoreCase) && !rawSettingsJson.Contains("api_key", StringComparison.OrdinalIgnoreCase), "AppSettings never persists cookies or API keys");
 
-    // Stage 2–12 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins & rollback)
+    // Stage 2–12 unit tests (GPU capability matrix, subtitles, mocked providers, sync, mpv plugins, private tools & Update All invariance)
     await Isuru.VC.Checks.Stage2To12Tests.RunUnitTestsAsync(root);
     await Isuru.VC.Checks.Stage12CompatibilityTests.RunUnitTestsAsync(Check);
+    await Isuru.VC.Checks.Stage12PrivateToolsTests.RunUnitTestsAsync(Check);
 
     if (args.Contains("--media"))
     {
+        using var privateMediaScope = await Isuru.VC.Checks.Stage12PrivateToolsTests.BootstrapIsolatedPrivateMediaStoreAsync(Path.Combine(root, "private-media-store"));
         using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var t = cts.Token;
         var ff = Tools.Require("ffmpeg");

@@ -1,0 +1,104 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Isuru.VC.Desktop.Views.DependenciesView">
+  <StackPanel Spacing="12">
+    <!-- Stage 11: Clean-Machine First-Run Setup Banner -->
+    <Border Classes="warning" IsVisible="{Binding HasMissingRequiredTools}">
+      <StackPanel Spacing="8">
+        <TextBlock FontWeight="Bold" Foreground="{DynamicResource WarningFgBrush}" Text="Private Media Tools Setup" />
+        <TextBlock Foreground="{DynamicResource WarningFgBrush}" TextWrapping="Wrap" FontSize="12" Text="{Binding FirstRunBannerText}" />
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <Button Classes="primary" Content="Step 1: Install Compatible FFmpeg" Command="{Binding OpenFfmpegCompatibilityCommand}" IsVisible="{Binding IsFfmpegMissing}" />
+          <Button Classes="primary" Content="Step 2: Install All Required Tools" Command="{Binding InstallAllRequiredToolsCommand}" IsEnabled="{Binding IsIdle}" />
+        </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <Border Classes="card">
+      <StackPanel Spacing="12">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="12" LineSpacing="8">
+          <StackPanel Spacing="2" MinWidth="280">
+            <TextBlock Classes="h2" Text="Private Application-Managed Dependencies" />
+            <TextBlock Classes="muted" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
+          </StackPanel>
+          <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6" VerticalAlignment="Center">
+            <Button Classes="primary" Content="Update All Tools (Excludes FFmpeg)" Command="{Binding UpdateAllToolsCommand}" IsEnabled="{Binding IsIdle}" />
+            <Button Content="Check Status" Command="{Binding RefreshDependenciesCommand}" IsEnabled="{Binding IsIdle}" />
+            <Button Content="Open Private Tools Folder" Command="{Binding OpenPrivateToolsFolderCommand}" />
+            <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" />
+          </WrapPanel>
+        </WrapPanel>
+
+        <!-- Progress bar during install / Update All -->
+        <StackPanel Spacing="4" IsVisible="{Binding IsBusy}">
+          <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding CurrentOperationLabel}" />
+          <ProgressBar Value="{Binding OperationProgress}" Maximum="100" Height="6" />
+        </StackPanel>
+
+        <!-- Quick Individual Install / Update Bar (yt-dlp, Deno, mpv, Python, ffsubsync) -->
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <Button Content="Install / Update yt-dlp" Command="{Binding InstallOrUpdateYtDlpCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install / Update Deno" Command="{Binding InstallOrUpdateDenoCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install / Update mpv" Command="{Binding InstallOrUpdateMpvCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install / Update Python" Command="{Binding InstallOrUpdatePythonCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Install / Update ffsubsync" Command="{Binding InstallOrUpdateFfsubsyncCommand}" IsEnabled="{Binding IsIdle}" />
+        </WrapPanel>
+
+        <!-- Responsive Dependency Cards (Zero fixed-width text overlap at 1024x768 or 200% DPI) -->
+        <ItemsControl ItemsSource="{Binding Dependencies}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <Border Classes="subtle" Padding="10,8" Margin="0,0,0,8">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Spacing="3">
+                    <WrapPanel Orientation="Horizontal" ItemSpacing="10" LineSpacing="2">
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" />
+                      <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding Version}" Classes="muted" FontSize="12" VerticalAlignment="Center" ToolTip.Tip="{Binding Location}" />
+                    </WrapPanel>
+                    <TextBlock Text="{Binding Location}" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Location}" />
+                    <TextBlock Text="{Binding UpdateGuidance}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" />
+                  </StackPanel>
+
+                  <WrapPanel Grid.Column="1" Orientation="Horizontal" ItemSpacing="6" LineSpacing="4" VerticalAlignment="Center">
+                    <Button Classes="primary"
+                            Content="{Binding PrimaryActionLabel}"
+                            Command="{Binding $parent[UserControl].DataContext.ExecuteToolActionCommand}"
+                            CommandParameter="{Binding Id}"
+                            IsEnabled="{Binding $parent[UserControl].DataContext.IsIdle}" />
+                    <Button Content="Repair"
+                            Command="{Binding $parent[UserControl].DataContext.RepairToolCommand}"
+                            CommandParameter="{Binding Id}"
+                            IsVisible="{Binding CanDirectUpdate}"
+                            IsEnabled="{Binding $parent[UserControl].DataContext.IsIdle}" />
+                    <Button Content="Rollback"
+                            Command="{Binding $parent[UserControl].DataContext.RollbackToolCommandActionCommand}"
+                            CommandParameter="{Binding Id}"
+                            IsVisible="{Binding HasRollback}"
+                            IsEnabled="{Binding $parent[UserControl].DataContext.IsIdle}" />
+                  </WrapPanel>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <!-- Last Update All Results Summary -->
+        <StackPanel Spacing="4" IsVisible="{Binding LastUpdateAllResults.Count}">
+          <TextBlock Classes="label" Text="Last Update All Summary (FFmpeg &amp; FFprobe Always Excluded)" />
+          <ListBox ItemsSource="{Binding LastUpdateAllResults}" MaxHeight="170">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <WrapPanel Orientation="Horizontal" ItemSpacing="10" Margin="4,3">
+                  <TextBlock FontWeight="SemiBold" Text="{Binding DisplayName}" />
+                  <TextBlock FontWeight="SemiBold" Text="{Binding Outcome}" />
+                  <TextBlock Classes="muted" FontSize="11.5" Text="{Binding Message}" TextWrapping="Wrap" />
+                </WrapPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</UserControl>

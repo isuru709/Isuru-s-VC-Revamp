@@ -9,8 +9,7 @@ public enum FfmpegUpdateMode
     SmartCompatible,
     LatestStable,
     MaximumHardwareSupport,
-    SystemManaged,
-    CustomInstallation,
+    CustomPrivateImport,
     LegacyCompatibility
 }
 

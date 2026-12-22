@@ -18,6 +18,23 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = vm;
 
+        // Optional diagnostic CLI arguments (--tab=N --subtab=M --width=W --height=H --theme=Light|Dark)
+        foreach (var arg in Environment.GetCommandLineArgs())
+        {
+            if (arg.StartsWith("--tab=", StringComparison.OrdinalIgnoreCase) && int.TryParse(arg[6..], out var ti))
+                vm.SelectedTabIndex = Math.Clamp(ti, 0, 5);
+            else if (arg.StartsWith("--subtab=", StringComparison.OrdinalIgnoreCase) && int.TryParse(arg[9..], out var sti))
+                vm.ToolsSubTabIndex = Math.Clamp(sti, 0, 4);
+            else if (arg.StartsWith("--width=", StringComparison.OrdinalIgnoreCase) && int.TryParse(arg[8..], out var w) && w >= 860)
+                Width = w;
+            else if (arg.StartsWith("--height=", StringComparison.OrdinalIgnoreCase) && int.TryParse(arg[9..], out var h) && h >= 640)
+                Height = h;
+            else if (arg.Equals("--theme=Light", StringComparison.OrdinalIgnoreCase))
+                vm.SetThemeState("Light");
+            else if (arg.Equals("--theme=Dark", StringComparison.OrdinalIgnoreCase))
+                vm.SetThemeState("Dark");
+        }
+
         // Apply saved theme immediately on startup.
         if (Application.Current is { } app)
         {

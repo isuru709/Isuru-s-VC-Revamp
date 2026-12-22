@@ -1,30 +1,31 @@
 # Isuru's VC — Media Studio (Revamp)
 A cross-platform C# / .NET 10 LTS / Avalonia `11.3.24` / CommunityToolkit.Mvvm `8.4.2` desktop media studio evolved from the original VB.NET/WPF `Isuru-s-VC` application. Independent sibling project; does not modify the original `Isuru-s-VC` repository.
 
-## Quick start
-The app requires .NET 10 SDK (for building from source), FFmpeg + FFprobe, yt-dlp, Deno (modern YouTube support), and mpv. No third-party binaries are bundled. The app resolves tools next to the executable, in a `tools/` folder, in standard user directories, or on `PATH`.
+## Quick start (Clean-Machine Private Dependencies)
+Isuru's VC downloads, verifies, and executes its own **private application-managed copies** of `FFmpeg`, `FFprobe`, `yt-dlp`, `Deno`, `mpv`, private `Python`, `ffsubsync`, `uosc`, and `thumbfast` inside your user app-data folder (`IsuruVC/tools/`). It **never** silently falls back to system `PATH`, `/usr/bin`, `~/.local/bin`, `~/.deno/bin`, `Program Files`, `WinGet`, `pipx`, `Snap`, or `Flatpak`.
 
+End users running published self-contained artifacts do **not** need to manually install FFmpeg, yt-dlp, Deno, mpv, or Python:
+1. Launch **Isuru's VC**.
+2. Open **`05 Tools & Plugins` → `FFmpeg Compatibility`** and click **`Install Compatible FFmpeg`** (or import a local paired FFmpeg+FFprobe folder into the private store).
+3. Click **`Update All Tools`** in the top-right header to install/update private `yt-dlp`, `Deno`, `mpv`, optional `Python`/`ffsubsync`, and `mpv` plugins (**FFmpeg and FFprobe are strictly excluded from Update All** and remain exclusively under the Smart FFmpeg Compatibility Manager).
+
+Building from source requires **.NET 10 SDK**:
 Windows PowerShell (from `Isuru-s-VC-Revamp` root):
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
-# Close and reopen terminal to refresh PATH, cd back to Isuru-s-VC-Revamp.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-tools.ps1
 dotnet restore Isuru.VC.slnx
 dotnet build Isuru.VC.slnx -c Release --no-restore
 dotnet run --project src/Isuru.VC.Desktop -c Release
 ```
-If WinGet cannot find mpv, obtain a trusted build via https://mpv.io/installation/ and place the portable distribution under `tools/` or add its directory to `PATH`.
 
 Ubuntu/Debian terminal (from `Isuru-s-VC-Revamp` root):
 ```bash
 bash scripts/setup-linux.sh
-export PATH="$HOME/.dotnet:$HOME/.local/bin:$HOME/.deno/bin:$PATH"
-bash scripts/check-tools.sh
 dotnet restore Isuru.VC.slnx
 dotnet build Isuru.VC.slnx -c Release --no-restore
 dotnet run --project src/Isuru.VC.Desktop -c Release
 ```
-Inspect `scripts/setup-linux.sh` before executing (uses `sudo apt-get` for system packages and user-local installers for .NET/Deno/pipx). For Linux VAAPI GPU encoding on Intel/AMD GPUs, ensure `intel-media-va-driver` or `mesa-va-drivers` is installed. Avalonia 11 targets X11/XWayland on Linux.
+On Windows, `app.manifest` configures standard UAC elevation (`requireAdministrator`, never bypassing UAC). On Linux, always launch the Avalonia GUI in your normal user desktop session (never via `sudo`); GPU render-node permission diagnostics appear under `05 Tools & Plugins → GPU Diagnostics`.
 
 ## Testing
 ```bash

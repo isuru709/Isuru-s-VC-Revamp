@@ -263,23 +263,27 @@ public sealed class FfmpegCompatibilityService
                 }
             }
 
-            // On Linux with VAAPI hardware, prefer distro-managed packages that match system libva/mesa libraries
+            // On Linux with VAAPI hardware, verify VA-API capability on private builds rather than assuming static compatibility
             if (profile.OperatingSystemName.Equals("Linux", StringComparison.OrdinalIgnoreCase))
             {
                 if (c.IsPackageManaged)
                 {
-                    score += mode == FfmpegUpdateMode.SystemManaged ? 160 : 75;
-                    if (profile.HasVaapiDrivers) score += 40;
-                    notes.Add("Distribution-managed build matches system VA-API & shared libraries.");
+                    ranked.Add(c with
+                    {
+                        RankScore = -400,
+                        Confidence = FfmpegCompatibilityConfidence.Incompatible,
+                        RecommendationNote = "Excluded: Isuru's VC uses strictly private application-managed FFmpeg builds (not system packages)."
+                    });
+                    continue;
                 }
-                else if (c.SupportedHardwareApis.Any(a => a.Equals("vaapi", StringComparison.OrdinalIgnoreCase)))
+                if (c.SupportedHardwareApis.Any(a => a.Equals("vaapi", StringComparison.OrdinalIgnoreCase)))
                 {
-                    score += 20;
+                    score += 40;
                 }
                 else if (profile.HasVaapiDrivers)
                 {
                     score -= 40;
-                    notes.Add("Static Linux build may not support system VA-API drivers.");
+                    notes.Add("Static Linux build may not support host VA-API drivers — verified during staged testing.");
                 }
             }
 
@@ -543,37 +547,8 @@ public sealed class FfmpegCandidateDiscoveryService
         var list = new List<FfmpegCandidate>();
         var arch = FfmpegCompatibilityService.NormalizeArch(profile.CpuArchitecture);
 
-        // 1. Always surface current system package-managed Linux FFmpeg as a trusted candidate if present
-        if (profile.OperatingSystemName.Equals("Linux", StringComparison.OrdinalIgnoreCase) &&
-            profile.ExistingInstallation is { IsPackageManaged: true } pkgInst)
-        {
-            list.Add(new FfmpegCandidate(
-                BuildId: pkgInst.BuildId,
-                Version: pkgInst.ShortVersion,
-                Provider: pkgInst.InstallSource,
-                Channel: "Distro Stable",
-                ReleaseDate: null,
-                OperatingSystemName: "Linux",
-                Architecture: arch,
-                DownloadUrl: "",
-                ExpectedSha256: pkgInst.FfmpegSha256,
-                ChecksumSourceUrl: null,
-                BuildConfiguration: pkgInst.BuildConfiguration,
-                AvailableEncoders: profile.ExistingWorkingEncoders,
-                AvailableDecoders: [],
-                AvailableFilters: [],
-                SupportedHardwareApis: profile.HasVaapiDrivers ? ["vaapi", "cpu"] : ["cpu"],
-                KnownDriverRequirements: "Matched to distribution Mesa/VA-API libraries",
-                MinimumNvidiaDriver: FfmpegCompatibilityService.KnownMinimumNvidiaDriverForFfmpeg(pkgInst.ShortVersion),
-                SharedLibraryRequirements: "Managed by distribution package manager",
-                SecurityStatus: FfmpegSecurityStatus.Supported,
-                Confidence: FfmpegCompatibilityConfidence.High,
-                LicenseSummary: "LGPL/GPL per distribution package",
-                IsTrustedSource: true,
-                IsPackageManaged: true));
-        }
-
-        // 2. Discover BtbN official GitHub Release builds (https://github.com/BtbN/FFmpeg-Builds/releases)
+        // Strictly private application-managed candidates ONLY (no system package-manager candidates):
+        // 1. Discover BtbN official GitHub Release builds (https://github.com/BtbN/FFmpeg-Builds/releases)
         try
         {
             var btbn = await FetchBtbnCandidatesAsync(profile.OperatingSystemName, arch, token);
@@ -581,7 +556,7 @@ public sealed class FfmpegCandidateDiscoveryService
         }
         catch { }
 
-        // 3. On Windows x64, also include official Gyan release build metadata (https://www.gyan.dev/ffmpeg/builds/)
+        // 2. On Windows x64, also include official Gyan release build metadata (https://www.gyan.dev/ffmpeg/builds/)
         if (profile.OperatingSystemName.Equals("Windows", StringComparison.OrdinalIgnoreCase) && arch == "x64")
         {
             try
