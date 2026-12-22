@@ -601,7 +601,7 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
             var (rec, _, _, explanation) = await installService.ComparePrivateAndSystemByHardwareAsync(
                 applyRecommendationInHybridMode: true,
                 token: opCts!.Token);
-            ActiveInstallation = rec ?? await installService.ResolveActiveAsync(forceRefresh: true, opCts.Token);
+            ActiveInstallation = await installService.ResolveActiveAsync(forceRefresh: true, opCts.Token);
             RecommendedCandidateSummary = explanation;
             SetStage(FfmpegOperationStage.Completed, explanation);
             setStatus(explanation);
@@ -696,7 +696,7 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         ReplaceCts();
         try
         {
-            var res = await rollbackService.ImportCustomDirectoryAsync(folder, runFullSyntheticValidation: false, SetStage, opCts!.Token);
+            var res = await rollbackService.ImportCustomDirectoryAsync(folder, runFullSyntheticValidation: true, SetStage, opCts!.Token);
             SetStage(res.FinalStage, res.Message);
             setStatus(res.Message);
             log(res.Message);

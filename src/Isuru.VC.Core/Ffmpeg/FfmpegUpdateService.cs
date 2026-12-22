@@ -72,6 +72,11 @@ public sealed class FfmpegRollbackService
         CancellationToken token = default)
     {
         using var lease = opLock.AcquireUpdateLease("Import custom private FFmpeg installation");
+        if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.SystemPreferred &&
+            await installService.ResolveSystemPairAsync(token) is { IsValidPair: true })
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "System Preferred is active. Switch to Hybrid Automatic or Private Only before importing and activating a private FFmpeg build.",
+                installService.GetCachedActive(), null, null);
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
             return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "Selected FFmpeg folder does not exist.", installService.GetCachedActive(), null, null);
 
@@ -162,10 +167,9 @@ public sealed class FfmpegRollbackService
         manifest.PreferSystemFfmpeg = false;
         manifest.UpdateMode = FfmpegUpdateMode.CustomPrivateImport;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "PrivateImport", buildId, privateInst.ShortVersion, privateInst.InstallSource, true, $"Imported private FFmpeg {privateInst.ShortVersion} into managed store."));
-        manifest.Save(installService.AppDataDir);
-
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, privateInst, token);
+        if (activationError != null)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError, active, valReport, null);
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Imported private FFmpeg {privateInst.ShortVersion}.");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Imported and activated private FFmpeg {privateInst.ShortVersion}.", active, valReport, null);
     }
@@ -447,10 +451,9 @@ public sealed class FfmpegRollbackService
         manifest.PreferSystemFfmpeg = true;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SystemInstall", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
             $"Installed/updated and validated system FFmpeg {sys.ShortVersion} via {pm}. {comparison.Summary}"));
-        manifest.Save(installService.AppDataDir);
-
-        installService.InvalidateCache();
-        var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        var (active, activationError) = await CommitVerifiedSelectionAsync(manifest, sys, token);
+        if (activationError != null)
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, activationError + " OS package changes are not rolled back.", active, sysValidation, comparison);
         onStage?.Invoke(FfmpegOperationStage.Completed, $"System FFmpeg {sys.ShortVersion} verified and active.");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
             $"System FFmpeg {sys.ShortVersion} installed via {pm}, validated, and activated. {comparison.Summary}",

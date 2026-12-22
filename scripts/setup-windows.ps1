@@ -1,36 +1,26 @@
-# Clean-machine Windows build-prerequisite script for Isuru's VC (https://isuruhub.us).
-# Isuru's VC downloads, verifies, and runs its own PRIVATE copies of FFmpeg, FFprobe,
-# yt-dlp, Deno, mpv, Python, ffsubsync, uosc, and thumbfast inside %APPDATA%\IsuruVC\tools\.
-# End users running published artifacts do NOT need to run this script or install system media tools!
+# Windows .NET 10 SDK prerequisites for source builds. Published builds do not need the SDK.
 $ErrorActionPreference = 'Stop'
-
 function Test-CommandExists($name) {
     return $null -ne (Get-Command $name -ErrorAction SilentlyContinue)
 }
-
-Write-Host '=== Inspecting Windows .NET 10 SDK (only required for building from source) ===' -ForegroundColor Cyan
-
 $hasDotnet10 = $false
 if (Test-CommandExists 'dotnet') {
     $sdks = & dotnet --list-sdks 2>$null
     if ($sdks -match '^10\.') { $hasDotnet10 = $true }
 }
-
-if ($hasDotnet10) {
-    Write-Host 'OK: .NET 10 SDK is already installed (ready to build from source).' -ForegroundColor Green
-} else {
+if (-not $hasDotnet10) {
     if (-not (Test-CommandExists 'winget')) {
-        throw 'Install .NET 10 SDK from https://dotnet.microsoft.com/download/dotnet/10.0 to build from source.'
+        throw 'Install .NET 10 SDK from https://dotnet.microsoft.com/download/dotnet/10.0 and reopen PowerShell.'
     }
-    Write-Host 'Installing .NET 10 SDK via WinGet...' -ForegroundColor Cyan
     winget install --exact --id Microsoft.DotNet.SDK.10 --source winget --accept-package-agreements --accept-source-agreements
+    if ($LASTEXITCODE -ne 0) { throw "WinGet failed ($LASTEXITCODE). Install the SDK manually or resolve the reported error." }
+    Write-Host 'Open a new PowerShell window before building to refresh PATH.'
+} else {
+    Write-Host 'OK: .NET 10 SDK is installed.' -ForegroundColor Green
 }
-
-Write-Host ''
-Write-Host '=== Clean-Machine Private Media Setup ===' -ForegroundColor Cyan
-Write-Host 'No system FFmpeg, yt-dlp, Deno, mpv, or Python installation is required.'
-Write-Host 'Launch Isuru''s VC (Windows UAC elevation supported via app.manifest), then:'
-Write-Host '  1. Open 05 Tools & Plugins -> FFmpeg Compatibility -> Install Compatible FFmpeg'
-Write-Host '  2. Click "Update All Tools" in the top-right header to install private yt-dlp, Deno, mpv, and plugins.'
-
-
+Write-Host 'Follow README.md for restore, build, run and publish commands.'
+Write-Host 'First launch: 05 Tools & Plugins -> Dependencies -> Hybrid Automatic -> Check Status.'
+Write-Host 'FFmpeg Compatibility -> Detect Best Build / Auto-Search & Test Best / Install Compatible FFmpeg.'
+Write-Host 'Dependencies -> Install All Required Tools or Update All Tools (excludes FFmpeg/FFprobe).'
+Write-Host 'mpv Plugins -> install and enable uosc for key-free subtitle search.'
+Write-Host 'System media tools are optional; verified system tools may be used in Hybrid Automatic.'
