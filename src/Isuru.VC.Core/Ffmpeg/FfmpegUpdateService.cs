@@ -175,6 +175,13 @@ public sealed class FfmpegRollbackService
         CancellationToken token = default)
     {
         using var lease = opLock.AcquireUpdateLease("Switch to system FFmpeg");
+        if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.PrivateOnly)
+        {
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "Cannot switch to System FFmpeg while 'Private Only' dependency mode is active. Switch Dependency Mode to 'Hybrid Automatic' or 'System Preferred' first.",
+                installService.GetCachedActive(), null, null);
+        }
+
         onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Verifying system FFmpeg + FFprobe pair…");
         var sys = await installService.ResolveSystemPairAsync(token);
         if (sys is not { IsValidPair: true })
@@ -190,15 +197,33 @@ public sealed class FfmpegRollbackService
 
         installService.InvalidateCache();
         var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        if (!VerifyPostActivationMatch(active, sys))
+        {
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                $"Post-activation check failed: active FFmpeg resolved to '{active?.FfmpegPath ?? "none"}' instead of requested system FFmpeg '{sys.FfmpegPath}'.",
+                active, null, null);
+        }
+
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to System ({sys.ShortVersion}).");
         return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to verified system FFmpeg {sys.ShortVersion} ({sys.FfmpegPath}).", active, null, null);
     }
 
     public async Task<FfmpegUpdateResult> SwitchToPrivateFfmpegAsync(
         Action<FfmpegOperationStage, string>? onStage = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        string? buildId = null)
     {
+        if (!string.IsNullOrWhiteSpace(buildId))
+            return await ActivateInstallationByIdAsync(buildId, onStage, token);
+
         using var lease = opLock.AcquireUpdateLease("Switch to private FFmpeg");
+        if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.SystemPreferred)
+        {
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "System Preferred dependency mode always prioritizes System FFmpeg when installed. Switch Dependency Mode to 'Hybrid Automatic' or 'Private Only' to pin Private FFmpeg.",
+                installService.GetCachedActive(), null, null);
+        }
+
         onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Verifying private managed FFmpeg + FFprobe pair…");
         var manifest = installService.LoadManifest();
         var priv = await installService.ResolvePrivatePairAsync(manifest, token);
@@ -210,47 +235,240 @@ public sealed class FfmpegRollbackService
         manifest.PreferSystemFfmpeg = false;
         manifest.ActiveBuildId = priv.BuildId;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SwitchToPrivate", priv.BuildId, priv.ShortVersion, priv.InstallSource, true,
-            $"Switched active FFmpeg to private build {priv.ShortVersion}."));
+            $"Switched active FFmpeg to private build {priv.ShortVersion} ({priv.BuildId})."));
         manifest.Save(installService.AppDataDir);
 
         installService.InvalidateCache();
         var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+        if (!VerifyPostActivationMatch(active, priv))
+        {
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                $"Post-activation check failed: active FFmpeg resolved to '{active?.BuildId ?? "none"}' instead of requested '{priv.BuildId}'.",
+                active, null, null);
+        }
+
         onStage?.Invoke(FfmpegOperationStage.Completed, $"Active FFmpeg switched to Private ({priv.ShortVersion}).");
-        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to private FFmpeg {priv.ShortVersion}.", active, null, null);
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"Switched to private FFmpeg {priv.ShortVersion} ({priv.BuildId}).", active, null, null);
+    }
+
+    /// <summary>
+    /// Stage 9: Activates an exact FFmpeg installation by unique BuildId (custom import, private managed, or system pair),
+    /// enforces DependencyOperationLock and dependency-mode conflict checks, and verifies post-activation path/SHA-256/BuildId.
+    /// </summary>
+    public async Task<FfmpegUpdateResult> ActivateInstallationByIdAsync(
+        string buildId,
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(buildId))
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "Target FFmpeg BuildId is required.", installService.GetCachedActive(), null, null);
+
+        using var lease = opLock.AcquireUpdateLease($"Activate FFmpeg {buildId}");
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, $"Verifying target FFmpeg installation '{buildId}'…");
+
+        var manifest = installService.LoadManifest();
+        var managed = manifest.ManagedInstallations.FirstOrDefault(m => string.Equals(m.BuildId, buildId, StringComparison.OrdinalIgnoreCase));
+
+        if (managed != null)
+        {
+            if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.SystemPreferred)
+            {
+                var sysCheck = await installService.ResolveSystemPairAsync(token);
+                if (sysCheck is { IsValidPair: true })
+                {
+                    return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                        $"Cannot activate private/custom build '{buildId}' while 'System Preferred' dependency mode is active and System FFmpeg is installed. Switch Dependency Mode to 'Hybrid Automatic' or 'Private Only' first.",
+                        installService.GetCachedActive(), null, null);
+                }
+            }
+
+            if (!File.Exists(managed.FfmpegPath) || !File.Exists(managed.FfprobePath))
+            {
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                    $"Installation '{buildId}' files are missing on disk ({managed.FfmpegPath}).",
+                    installService.GetCachedActive(), null, null);
+            }
+
+            var verified = await FfmpegInstallationService.InspectPairAsync(
+                managed.FfmpegPath, managed.FfprobePath, managed.InstallSource, true, managed.IsCustom, token);
+            if (!verified.IsValidPair)
+            {
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                    $"Installation '{buildId}' failed pair verification: {verified.ValidationError}",
+                    installService.GetCachedActive(), null, null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(manifest.ActiveBuildId) &&
+                !string.Equals(manifest.ActiveBuildId, managed.BuildId, StringComparison.OrdinalIgnoreCase))
+            {
+                manifest.PreviousBuildId = manifest.ActiveBuildId;
+            }
+            manifest.ActiveBuildId = managed.BuildId;
+            manifest.PreferSystemFfmpeg = false;
+            manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "ActivateById", managed.BuildId, verified.ShortVersion, managed.InstallSource, true,
+                $"Activated exact FFmpeg build '{managed.BuildId}' ({verified.ShortVersion})."));
+            manifest.Save(installService.AppDataDir);
+
+            installService.InvalidateCache();
+            var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+            var expected = verified with { BuildId = managed.BuildId };
+            if (!VerifyPostActivationMatch(active, expected))
+            {
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                    $"Post-activation verification failed for '{managed.BuildId}': resolved '{active?.BuildId ?? "none"}' ({active?.FfmpegPath ?? "none"}).",
+                    active, null, null);
+            }
+
+            onStage?.Invoke(FfmpegOperationStage.Completed, $"Activated FFmpeg {verified.ShortVersion} ({managed.BuildId}).");
+            return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
+                $"Activated exact FFmpeg build '{managed.BuildId}' ({verified.ShortVersion}).", active, null, null);
+        }
+
+        // Check if buildId matches the verified system installation
+        var sys = await installService.ResolveSystemPairAsync(token);
+        if (sys is { IsValidPair: true } && string.Equals(sys.BuildId, buildId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.PrivateOnly)
+            {
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                    $"Cannot activate System FFmpeg '{buildId}' while 'Private Only' dependency mode is active. Switch to 'Hybrid Automatic' or 'System Preferred' first.",
+                    installService.GetCachedActive(), null, null);
+            }
+
+            manifest.PreferSystemFfmpeg = true;
+            manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "ActivateById", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
+                $"Activated system FFmpeg '{sys.BuildId}' ({sys.FfmpegPath})."));
+            manifest.Save(installService.AppDataDir);
+
+            installService.InvalidateCache();
+            var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
+            if (!VerifyPostActivationMatch(active, sys))
+            {
+                return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                    $"Post-activation verification failed for system FFmpeg '{sys.BuildId}'.", active, null, null);
+            }
+
+            onStage?.Invoke(FfmpegOperationStage.Completed, $"Activated System FFmpeg {sys.ShortVersion} ({sys.BuildId}).");
+            return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
+                $"Activated verified system FFmpeg '{sys.BuildId}' ({sys.ShortVersion}).", active, null, null);
+        }
+
+        return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+            $"FFmpeg build '{buildId}' was not found among managed or system installations.",
+            installService.GetCachedActive(), null, null);
+    }
+
+    private static bool VerifyPostActivationMatch(FfmpegInstallation? actual, FfmpegInstallation expected)
+    {
+        if (actual is not { IsValidPair: true }) return false;
+        if (!string.Equals(actual.BuildId, expected.BuildId, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.Equals(Path.GetFullPath(actual.FfmpegPath), Path.GetFullPath(expected.FfmpegPath), StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.Equals(Path.GetFullPath(actual.FfprobePath), Path.GetFullPath(expected.FfprobePath), StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrWhiteSpace(expected.FfmpegSha256) &&
+            !string.Equals(actual.FfmpegSha256, expected.FfmpegSha256, StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
     }
 
     public async Task<FfmpegUpdateResult> InstallOrUpdateSystemFfmpegAsync(
         Action<FfmpegOperationStage, string>? onStage = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        FfmpegValidationReport? existingBaseline = null,
+        bool allowCapabilityRegression = false)
     {
         using var lease = opLock.AcquireUpdateLease("Install/Update system FFmpeg");
+        if (ManagedToolRegistry.Default.ResolutionMode == DependencyResolutionMode.PrivateOnly)
+        {
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                "System FFmpeg cannot be activated while 'Private Only' dependency mode is selected. Switch Dependency Mode to 'Hybrid Automatic' or 'System Preferred' first.",
+                installService.GetCachedActive(), null, null);
+        }
+
         var pkgSvc = new SystemPackageManagerService();
         var pm = pkgSvc.DetectPackageManager();
         if (pm == SystemPackageManagerKind.None)
             return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "No supported system package manager found on this OS.", installService.GetCachedActive(), null, null);
+
+        // Stage 10: Capture current working baseline BEFORE system install/update so we can detect regressions!
+        var valSvc = new FfmpegValidationService();
+        var baseline = existingBaseline;
+        if (baseline == null)
+        {
+            var curActive = await installService.ResolveActiveAsync(forceRefresh: true, token);
+            if (curActive is { IsValidPair: true })
+            {
+                onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Capturing baseline validation of current FFmpeg before system update…");
+                baseline = await valSvc.ValidateInstallationAsync(
+                    curActive.FfmpegPath, curActive.FfprobePath, curActive.InstallSource,
+                    curActive.IsApplicationManaged, curActive.IsCustom, onStage, token);
+            }
+        }
 
         onStage?.Invoke(FfmpegOperationStage.Downloading, $"Installing/updating system FFmpeg via {pm} (authorization prompt may appear)…");
         var res = await pkgSvc.InstallOrUpgradeToolAsync(ManagedMediaTool.Ffmpeg, upgradeOnly: false, token);
         if (!res.Success)
             return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, res.Message, installService.GetCachedActive(), null, null);
 
-        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Validating newly installed system FFmpeg + FFprobe pair…");
+        onStage?.Invoke(FfmpegOperationStage.TestingExecutable, "Running full baseline validation on newly installed system FFmpeg + FFprobe…");
         var sys = await installService.ResolveSystemPairAsync(token);
         if (sys is not { IsValidPair: true })
             return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed, "System package command succeeded, but paired ffmpeg + ffprobe could not be verified.", installService.GetCachedActive(), null, null);
 
+        var sysValidation = await valSvc.ValidateInstallationAsync(
+            sys.FfmpegPath, sys.FfprobePath, sys.InstallSource, isAppManaged: false, isCustom: false, onStage: onStage, token: token);
+        var comparison = FfmpegCompatibilityService.CompareAgainstBaseline(baseline, sysValidation);
+
+        if (!sysValidation.Passed)
+        {
+            var mFail = installService.LoadManifest();
+            mFail.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SystemValidationFailed", sys.BuildId, sys.ShortVersion, sys.InstallSource, false, comparison.Summary));
+            mFail.Save(installService.AppDataDir);
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                $"System FFmpeg failed full baseline validation and was NOT activated: {comparison.Summary}",
+                installService.GetCachedActive(), sysValidation, comparison);
+        }
+
+        if (baseline is { Passed: true } && !comparison.CandidatePreservesExistingCapabilities && !allowCapabilityRegression)
+        {
+            var mReg = installService.LoadManifest();
+            mReg.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SystemRegressionBlocked", sys.BuildId, sys.ShortVersion, sys.InstallSource, false, comparison.Summary));
+            mReg.Save(installService.AppDataDir);
+            return new FfmpegUpdateResult(false, FfmpegOperationStage.Failed,
+                $"System FFmpeg passed basic tests but regressed existing capabilities and was NOT activated: {comparison.Summary}",
+                installService.GetCachedActive(), sysValidation, comparison);
+        }
+
         var manifest = installService.LoadManifest();
         manifest.PreferSystemFfmpeg = true;
         manifest.History.Add(new FfmpegHistoryEntry(DateTimeOffset.UtcNow, "SystemInstall", sys.BuildId, sys.ShortVersion, sys.InstallSource, true,
-            $"Installed/updated system FFmpeg {sys.ShortVersion} via {pm}."));
+            $"Installed/updated and validated system FFmpeg {sys.ShortVersion} via {pm}. {comparison.Summary}"));
         manifest.Save(installService.AppDataDir);
 
         installService.InvalidateCache();
         var active = await installService.ResolveActiveAsync(forceRefresh: true, token);
         onStage?.Invoke(FfmpegOperationStage.Completed, $"System FFmpeg {sys.ShortVersion} verified and active.");
-        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed, $"System FFmpeg {sys.ShortVersion} installed via {pm} and activated.", active, null, null);
+        return new FfmpegUpdateResult(true, FfmpegOperationStage.Completed,
+            $"System FFmpeg {sys.ShortVersion} installed via {pm}, validated, and activated. {comparison.Summary}",
+            active, sysValidation, comparison);
     }
 }
+
+public sealed record FfmpegAutoSearchPlan(
+    int LocalCandidatesToTest,
+    int RemoteCandidatesToTest,
+    long EstimatedRemoteDownloadBytes,
+    IReadOnlyList<FfmpegCandidate> Shortlist)
+{
+    public double EstimatedDownloadMb => EstimatedRemoteDownloadBytes / (1024d * 1024d);
+    public string Summary =>
+        $"Shortlist: {LocalCandidatesToTest} local + {RemoteCandidatesToTest} remote candidate(s) (estimated download ~{EstimatedDownloadMb:F1} MB).";
+}
+
+public sealed record FfmpegAutoSearchResult(
+    bool Cancelled,
+    int CandidatesTested,
+    IReadOnlyList<FfmpegCandidate> RankedCandidates,
+    FfmpegCandidate? RecommendedCandidate,
+    string Summary);
 
 /// <summary>
 /// Downloads, verifies, extracts, runtime-tests, compares against baseline, and atomically
@@ -282,6 +500,191 @@ public sealed class FfmpegUpdateService
         http.DefaultRequestHeaders.Add("User-Agent", AppConstants.UserAgent);
     }
 
+    public static FfmpegAutoSearchPlan PlanBoundedAutoSearch(
+        IReadOnlyList<FfmpegCandidate> candidates,
+        MachineCompatibilityProfile profile,
+        FfmpegUpdateMode mode,
+        int maxRemoteDownloads = 2)
+    {
+        maxRemoteDownloads = Math.Clamp(maxRemoteDownloads, 0, 3);
+        var ranked = FfmpegCompatibilityService.RankCandidates(candidates, profile, mode);
+        var eligible = ranked.Where(c => c.IsEligible && c.ValidationResult == null).ToList();
+
+        var localList = eligible.Where(c => c.IsInstalledLocally || c.IsPackageManaged).Take(2).ToList();
+        var remoteList = eligible
+            .Where(c => !c.IsInstalledLocally && !c.IsPackageManaged && !string.IsNullOrWhiteSpace(c.DownloadUrl))
+            .Take(maxRemoteDownloads)
+            .ToList();
+
+        long estBytes = remoteList.Sum(c => c.DownloadSizeBytes ?? 65L * 1024 * 1024);
+        var shortlist = localList.Concat(remoteList).ToList();
+        return new FfmpegAutoSearchPlan(localList.Count, remoteList.Count, estBytes, shortlist);
+    }
+
+    /// <summary>
+    /// Stage 7 & 9 fix: Validates an explicit local/system/custom candidate using ITS OWN paths
+    /// (never assuming it is currently active!), and persists the report to FfmpegCandidateValidationCache.
+    /// </summary>
+    public async Task<FfmpegValidationReport> ValidateLocalCandidateAsync(
+        FfmpegCandidate candidate,
+        MachineCompatibilityProfile? profile = null,
+        Action<FfmpegOperationStage, string>? onStage = null,
+        CancellationToken token = default)
+    {
+        string? ff = candidate.LocalFfmpegPath;
+        string? fp = candidate.LocalFfprobePath;
+
+        if ((string.IsNullOrWhiteSpace(ff) || string.IsNullOrWhiteSpace(fp)) && candidate.IsPackageManaged)
+        {
+            var sys = await installService.ResolveSystemPairAsync(token);
+            ff = sys?.FfmpegPath;
+            fp = sys?.FfprobePath;
+        }
+        else if (string.IsNullOrWhiteSpace(ff) || string.IsNullOrWhiteSpace(fp))
+        {
+            var manifest = installService.LoadManifest();
+            var match = manifest.ManagedInstallations.FirstOrDefault(m => string.Equals(m.BuildId, candidate.BuildId, StringComparison.OrdinalIgnoreCase));
+            ff = match?.FfmpegPath;
+            fp = match?.FfprobePath;
+        }
+
+        if (string.IsNullOrWhiteSpace(ff) || string.IsNullOrWhiteSpace(fp))
+        {
+            var fail = new FfmpegValidationReport(
+                false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+                [], [], [$"Local executables for candidate '{candidate.BuildId}' could not be located."], [], DateTimeOffset.UtcNow);
+            if (profile != null)
+                new FfmpegCandidateValidationCache(installService.AppDataDir).Save(candidate, profile, fail);
+            return fail;
+        }
+
+        var report = await validationService.ValidateInstallationAsync(
+            ff, fp, candidate.Provider,
+            isAppManaged: !candidate.IsPackageManaged,
+            isCustom: FfmpegCompatibilityService.IsCustomCandidate(candidate),
+            onStage: onStage, token: token);
+
+        if (profile != null)
+            new FfmpegCandidateValidationCache(installService.AppDataDir).Save(candidate, profile, report);
+
+        return report;
+    }
+
+    /// <summary>
+    /// Stage 8: Bounded automatic candidate search. Evaluates eligible local candidates first (0 download cost),
+    /// then downloads and runtime-tests up to maxRemoteDownloads shortlisted remote builds, persists every result
+    /// to FfmpegCandidateValidationCache, re-ranks candidates, and stops early when a verified winner is found.
+    /// </summary>
+    public async Task<FfmpegAutoSearchResult> AutoSearchBestCandidateAsync(
+        IReadOnlyList<FfmpegCandidate> rawCandidates,
+        MachineCompatibilityProfile profile,
+        FfmpegUpdateMode mode,
+        FfmpegValidationReport? baseline,
+        int maxRemoteDownloads = 2,
+        bool includeRemoteDownloads = true,
+        Action<FfmpegAutoSearchPlan>? onPlanReady = null,
+        Action<FfmpegOperationStage, string>? onStage = null,
+        Action<double>? onDownloadProgress = null,
+        CancellationToken token = default)
+    {
+        var working = rawCandidates.ToList();
+        var plan = PlanBoundedAutoSearch(working, profile, mode, includeRemoteDownloads ? maxRemoteDownloads : 0);
+        onPlanReady?.Invoke(plan);
+
+        var valCache = new FfmpegCandidateValidationCache(installService.AppDataDir);
+        int tested = 0;
+        bool cancelled = false;
+
+        foreach (var target in plan.Shortlist)
+        {
+            if (token.IsCancellationRequested)
+            {
+                cancelled = true;
+                break;
+            }
+
+            FfmpegValidationReport? report = null;
+            try
+            {
+                if (target.IsInstalledLocally || target.IsPackageManaged)
+                {
+                    onStage?.Invoke(FfmpegOperationStage.TestingExecutable,
+                        $"Auto-search ({tested + 1}/{plan.Shortlist.Count}): validating local {target.Provider} {target.Version}…");
+                    report = await ValidateLocalCandidateAsync(target, profile, onStage, token);
+                }
+                else
+                {
+                    onStage?.Invoke(FfmpegOperationStage.Downloading,
+                        $"Auto-search ({tested + 1}/{plan.Shortlist.Count}): staged download & test of {target.Provider} {target.Version} ({target.DownloadSizeDisplay})…");
+                    var res = await DownloadTestAndActivateAsync(
+                        target, baseline, testOnly: true, allowCapabilityRegression: true,
+                        onStage: onStage, onDownloadProgress: onDownloadProgress, token: token, profileForCache: profile);
+                    report = res.CandidateValidation ?? new FfmpegValidationReport(
+                        false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+                        [], [], [res.Message], [], DateTimeOffset.UtcNow);
+                    valCache.Save(target, profile, report);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                break;
+            }
+            catch (Exception ex)
+            {
+                report = new FfmpegValidationReport(
+                    false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+                    [], [], [ex.Message], [], DateTimeOffset.UtcNow);
+                valCache.Save(target, profile, report);
+            }
+
+            tested++;
+            if (report != null)
+            {
+                int idx = working.FindIndex(c => string.Equals(c.BuildId, target.BuildId, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0)
+                {
+                    var verStatus = !report.Passed
+                        ? FfmpegVerificationStatus.FailedRuntimeValidation
+                        : report.VerifiedGpuEncoders.Count > 0
+                            ? FfmpegVerificationStatus.VerifiedHardwareCompatible
+                            : FfmpegVerificationStatus.VerifiedCompatible;
+                    working[idx] = working[idx] with
+                    {
+                        ValidationResult = report,
+                        VerificationStatus = verStatus,
+                        AvailableEncoders = report.VerifiedCpuEncoders.Concat(report.VerifiedGpuEncoders).Distinct(StringComparer.Ordinal).ToArray()
+                    };
+                }
+
+                // Early stop: if a verified local/hardware candidate already wins cleanly without regression for SmartCompatible/MaximumHardwareSupport/LegacyCompatibility
+                if (report.Passed &&
+                    (mode is FfmpegUpdateMode.SmartCompatible or FfmpegUpdateMode.MaximumHardwareSupport or FfmpegUpdateMode.LegacyCompatibility))
+                {
+                    var cmp = FfmpegCompatibilityService.CompareAgainstBaseline(baseline, report);
+                    if (cmp.CandidatePreservesExistingCapabilities &&
+                        (report.VerifiedGpuEncoders.Count > 0 || (!profile.HasIntelGpu && !profile.HasAmdGpu && !profile.HasNvidiaGpu)))
+                    {
+                        var midRank = FfmpegCompatibilityService.RankCandidates(working, profile, mode);
+                        var top = FfmpegCompatibilityService.GetRecommendedCandidate(midRank);
+                        if (top != null && string.Equals(top.BuildId, target.BuildId, StringComparison.OrdinalIgnoreCase))
+                            break;
+                    }
+                }
+            }
+        }
+
+        var finalRanked = FfmpegCompatibilityService.RankCandidates(working, profile, mode);
+        var winner = FfmpegCompatibilityService.GetRecommendedCandidate(finalRanked);
+        var summary = cancelled
+            ? $"Auto-search cancelled after testing {tested} candidate(s). Verified results were cached."
+            : winner != null
+                ? $"Auto-search tested {tested} candidate(s). Best verified match for {mode}: {winner.Provider} {winner.Version} ({winner.VerificationStatusLabel})."
+                : $"Auto-search tested {tested} candidate(s), but no eligible compatible build was found for {mode}.";
+
+        return new FfmpegAutoSearchResult(cancelled, tested, finalRanked, winner, summary);
+    }
+
     public async Task<FfmpegUpdateResult> DownloadTestAndActivateAsync(
         FfmpegCandidate candidate,
         FfmpegValidationReport? existingBaseline,
@@ -289,7 +692,8 @@ public sealed class FfmpegUpdateService
         bool allowCapabilityRegression = false,
         Action<FfmpegOperationStage, string>? onStage = null,
         Action<double>? onDownloadProgress = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        MachineCompatibilityProfile? profileForCache = null)
     {
         using var lease = opLock.AcquireUpdateLease($"FFmpeg update ({candidate.BuildId})");
 
@@ -360,6 +764,9 @@ public sealed class FfmpegUpdateService
 
             var validation = await validationService.ValidateInstallationAsync(
                 stagedFf, stagedFp, candidate.Provider, isAppManaged: true, isCustom: false, onStage: onStage, token: token);
+
+            if (profileForCache != null)
+                new FfmpegCandidateValidationCache(installService.AppDataDir).Save(candidate, profileForCache, validation);
 
             var comparison = FfmpegCompatibilityService.CompareAgainstBaseline(existingBaseline, validation);
             if (!validation.Passed)

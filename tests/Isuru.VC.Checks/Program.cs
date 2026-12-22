@@ -150,6 +150,7 @@ try
     await Isuru.VC.Checks.Stage12CompatibilityTests.RunUnitTestsAsync(Check);
     await Isuru.VC.Checks.Stage12PrivateToolsTests.RunUnitTestsAsync(Check);
     await Isuru.VC.Checks.Stage15HybridAndHardwareTests.RunUnitTestsAsync(Check);
+    await Isuru.VC.Checks.Stage18CompatibilityEngineTests.RunUnitTestsAsync(Check);
 
     if (args.Contains("--live-python"))
     {

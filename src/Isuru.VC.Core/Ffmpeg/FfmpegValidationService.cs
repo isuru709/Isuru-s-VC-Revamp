@@ -67,6 +67,12 @@ public sealed class FfmpegValidationService
 
         bool h264Ok = false, h265Ok = false, mp3Ok = false, burnInOk = false, mkvMuxOk = false, mp4MuxOk = false, progressOk = false, ffprobeInspectOk = false;
 
+        var verifiedDeviceCaps = new List<DeviceEncoderCapabilityKey>();
+        int verifiedLegacyPresets = 0;
+        int totalLegacyPresets = 0;
+        bool outputBitDepthVerified = false;
+        string? bitDepthSummary = null;
+
         try
         {
             // Generate small synthetic source MP4 (video + audio) using the candidate itself
@@ -89,16 +95,26 @@ public sealed class FfmpegValidationService
             else failed.Add("Software H.264 (libx264) test encode failed.");
             if (!progressOk) warnings.Add("FFmpeg progress pipe output format differed from expected out_time_us=.");
 
-            // Test FFprobe media inspection on synthetic file
+            // Test FFprobe media inspection & real 8-bit output verification on synthetic file
             if (h264Ok)
             {
                 var fpJson = await RunProcessAsync(ffprobePath,
-                    ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", srcMp4],
+                    ["-v", "error", "-print_format", "json", "-count_frames", "-show_format", "-show_streams", srcMp4],
                     workDir, TimeSpan.FromSeconds(10), token);
                 ffprobeInspectOk = fpJson.ExitCode == 0 &&
                                    fpJson.Stdout.Contains("\"codec_type\": \"video\"", StringComparison.OrdinalIgnoreCase) &&
                                    fpJson.Stdout.Contains("\"codec_type\": \"audio\"", StringComparison.OrdinalIgnoreCase);
                 if (!ffprobeInspectOk) failed.Add("FFprobe JSON inspection failed on synthetic video.");
+                else
+                {
+                    var bd8 = EncoderCapabilityService.ParseFfprobeBitDepthInspection(fpJson.Stdout, 8);
+                    outputBitDepthVerified = bd8.Ok;
+                    bitDepthSummary = bd8.Ok
+                        ? $"8-bit verified ({bd8.CodecName}/{bd8.PixelFormat})"
+                        : bd8.Reason;
+                    if (!bd8.Ok && !string.IsNullOrWhiteSpace(bd8.Reason))
+                        warnings.Add("8-bit output inspection: " + bd8.Reason);
+                }
             }
 
             // Test libx265 when compiled in
@@ -153,13 +169,23 @@ public sealed class FfmpegValidationService
             }
 
             // Probe actual GPU & remaining CPU encoders using THIS explicit staged ffmpeg binary
-            onStage?.Invoke(FfmpegOperationStage.TestingGpuEncoders, "Probing GPU & software encoders on candidate build…");
+            onStage?.Invoke(FfmpegOperationStage.TestingGpuEncoders, "Probing GPU & software encoders (per-device + ffprobe bit-depth) on candidate build…");
             var isolatedCapService = new EncoderCapabilityService(
                 findFfmpeg: () => ffmpegPath,
                 cachePath: Path.Combine(workDir, "probe-cache.json"));
             var capReport = await isolatedCapService.DetectAllAsync(forceRefresh: true, null, token);
-            foreach (var cap in capReport.Capabilities.Where(c => c.IsUsable))
+            foreach (var cap in capReport.Capabilities)
             {
+                if (cap.ModeResults is { Count: > 0 })
+                {
+                    foreach (var mr in cap.ModeResults.Where(m => m.ProfileMode == EncodingProfileMode.LegacyOriginal))
+                    {
+                        totalLegacyPresets++;
+                        if (mr.Supported) verifiedLegacyPresets++;
+                    }
+                }
+
+                if (!cap.IsUsable) continue;
                 if (cap.Family == "cpu")
                 {
                     if (!verifiedCpu.Contains(cap.EncoderId, StringComparer.Ordinal))
@@ -169,8 +195,27 @@ public sealed class FfmpegValidationService
                 {
                     if (!verifiedGpu.Contains(cap.EncoderId, StringComparer.Ordinal))
                         verifiedGpu.Add(cap.EncoderId);
+
+                    var devs = cap.UsableDevices is { Count: > 0 }
+                        ? cap.UsableDevices
+                        : [new UsableDeviceOption(cap.DeviceIdentifier ?? "auto", cap.DeviceName, cap.HardwareVendor, cap.Supports8Bit, cap.Supports10Bit, cap.Supports12Bit)];
+
+                    foreach (var dev in devs)
+                    {
+                        if (dev.Supports8Bit)
+                            verifiedDeviceCaps.Add(new DeviceEncoderCapabilityKey(dev.DeviceId, dev.Vendor, dev.DeviceName, cap.EncoderId, 8, cap.PreferredVerifiedProfile, true));
+                        if (dev.Supports10Bit)
+                            verifiedDeviceCaps.Add(new DeviceEncoderCapabilityKey(dev.DeviceId, dev.Vendor, dev.DeviceName, cap.EncoderId, 10, cap.PreferredVerifiedProfile, true));
+                        if (dev.Supports12Bit)
+                            verifiedDeviceCaps.Add(new DeviceEncoderCapabilityKey(dev.DeviceId, dev.Vendor, dev.DeviceName, cap.EncoderId, 12, cap.PreferredVerifiedProfile, true));
+                    }
                 }
             }
+
+            var has10 = capReport.Capabilities.Any(c => c.IsUsable && c.Supports10Bit);
+            var has12 = capReport.Capabilities.Any(c => c.IsUsable && c.Supports12Bit);
+            if (outputBitDepthVerified)
+                bitDepthSummary = $"ffprobe verified: 8-bit{(has10 ? ", 10-bit" : "")}{(has12 ? ", 12-bit" : "")}";
         }
         finally
         {
@@ -188,7 +233,12 @@ public sealed class FfmpegValidationService
             ffVerOk, fpVerOk, pairOk,
             muxersOk, audioEncOk, filtersOk,
             h264Ok, h265Ok, mp3Ok, burnInOk, mkvMuxOk, mp4MuxOk, progressOk, ffprobeInspectOk,
-            verifiedCpu, verifiedGpu, failed, warnings, DateTimeOffset.UtcNow);
+            verifiedCpu, verifiedGpu, failed, warnings, DateTimeOffset.UtcNow,
+            VerifiedDeviceCapabilities: verifiedDeviceCaps,
+            VerifiedLegacyOriginalPresets: verifiedLegacyPresets,
+            TotalLegacyOriginalPresets: totalLegacyPresets,
+            OutputBitDepthVerified: outputBitDepthVerified,
+            BitDepthVerificationSummary: bitDepthSummary);
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(

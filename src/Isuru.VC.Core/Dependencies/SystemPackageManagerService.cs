@@ -111,10 +111,108 @@ public sealed class SystemPackageManagerService
         };
     }
 
+    public static readonly string[] ProtectedFfmpegPackagePrefixes =
+    [
+        "ffmpeg",
+        "ffprobe",
+        "libavcodec",
+        "libavformat",
+        "libavfilter",
+        "libavutil",
+        "libavdevice",
+        "libswscale",
+        "libswresample",
+        "libpostproc"
+    ];
+
+    public static bool IsProtectedFfmpegPackageName(string packageName)
+    {
+        var lower = (packageName ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(lower)) return false;
+        // Strip arch suffix like libavcodec60:amd64
+        int colon = lower.IndexOf(':');
+        if (colon > 0) lower = lower[..colon];
+        return ProtectedFfmpegPackagePrefixes.Any(p =>
+            lower.Equals(p, StringComparison.Ordinal) ||
+            lower.StartsWith(p, StringComparison.Ordinal));
+    }
+
+    public static IReadOnlyList<string> ParseAptSimulationFfmpegImpacts(string simulationStdout)
+    {
+        var impacts = new List<string>();
+        foreach (var raw in (simulationStdout ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (raw.StartsWith("Inst ", StringComparison.Ordinal) ||
+                raw.StartsWith("Remv ", StringComparison.Ordinal) ||
+                raw.StartsWith("Purg ", StringComparison.Ordinal) ||
+                raw.StartsWith("Conf ", StringComparison.Ordinal))
+            {
+                var parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && IsProtectedFfmpegPackageName(parts[1]))
+                    impacts.Add(raw);
+            }
+        }
+        return impacts.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    public async Task<(bool TouchesFfmpeg, IReadOnlyList<string> ImpactedPackages, string? RawOutput)>
+        SimulateTransactionForFfmpegImpactAsync(
+            IReadOnlyList<string> packages,
+            bool upgradeOnly = false,
+            CancellationToken token = default)
+    {
+        var pm = DetectPackageManager();
+        if (pm != SystemPackageManagerKind.Apt)
+            return (false, [], null);
+
+        var aptGet = findUtility("apt-get");
+        if (string.IsNullOrWhiteSpace(aptGet))
+            return (false, [], null);
+
+        var simArgs = new List<string> { "-s", "install" };
+        if (upgradeOnly) simArgs.Add("--only-upgrade");
+        simArgs.AddRange(packages);
+
+        var (code, stdout, stderr) = await runCommand(aptGet, simArgs.ToArray(), token);
+        var combined = stdout + "\n" + stderr;
+        var impacts = ParseAptSimulationFfmpegImpacts(combined);
+        return (impacts.Count > 0, impacts, combined);
+    }
+
+    public async Task<string> SnapshotSystemMultimediaPackagesAsync(CancellationToken token = default)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                if (findUtility("dpkg-query") is { } dpkgQuery)
+                {
+                    var (code, stdout, _) = await runCommand(dpkgQuery, ["-W", "-f=${Package}=${Version}\n", "ffmpeg", "libavcodec*", "libavformat*", "libavfilter*", "libavutil*", "libswscale*"], token);
+                    if (code == 0 || !string.IsNullOrWhiteSpace(stdout))
+                    {
+                        var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                            .Where(l => !l.EndsWith('='))
+                            .OrderBy(l => l, StringComparer.Ordinal);
+                        return string.Join(';', lines);
+                    }
+                }
+                else if (findUtility("dpkg") is { } dpkg)
+                {
+                    var (code, stdout, _) = await runCommand(dpkg, ["-l", "ffmpeg", "libavcodec*", "libavformat*"], token);
+                    if (code == 0 || !string.IsNullOrWhiteSpace(stdout))
+                        return stdout.Trim();
+                }
+            }
+        }
+        catch { }
+        return "";
+    }
+
     public Task<SystemPackageResult> InstallOrUpgradeToolAsync(
         ManagedMediaTool tool,
         bool upgradeOnly = false,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        bool blockIfTouchesFfmpeg = false)
     {
         var pm = DetectPackageManager();
         var pkgs = ResolvePackageNames(tool, pm);
@@ -124,13 +222,14 @@ public sealed class SystemPackageManagerService
                 false, pm, pkgs, -1,
                 $"No supported system package adapter is available for {ManagedToolRegistry.DisplayName(tool)} on this OS."));
         }
-        return InstallOrUpgradePackagesAsync(pkgs, upgradeOnly, token);
+        return InstallOrUpgradePackagesAsync(pkgs, upgradeOnly, token, blockIfTouchesFfmpeg);
     }
 
     public async Task<SystemPackageResult> InstallOrUpgradePackagesAsync(
         IReadOnlyList<string> packages,
         bool upgradeOnly = false,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        bool blockIfTouchesFfmpeg = false)
     {
         var cleanPkgs = packages
             .Where(p => !string.IsNullOrWhiteSpace(p) && p.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or '+' or ':'))
@@ -143,6 +242,26 @@ public sealed class SystemPackageManagerService
 
         if (pm == SystemPackageManagerKind.None)
             return new SystemPackageResult(false, pm, cleanPkgs, -1, "No supported system package manager detected.");
+
+        // Stage 11 hard guard: during Update All / non-FFmpeg installs, block any package transaction
+        // that directly names or indirectly pulls/modifies FFmpeg or libav* packages!
+        if (blockIfTouchesFfmpeg)
+        {
+            var directBlocked = cleanPkgs.Where(IsProtectedFfmpegPackageName).ToList();
+            if (directBlocked.Count > 0)
+            {
+                return new SystemPackageResult(false, pm, cleanPkgs, -2,
+                    $"Blocked package transaction to protect FFmpeg/FFprobe ({string.Join(", ", directBlocked)}). Manage FFmpeg exclusively via Smart FFmpeg Compatibility Manager.");
+            }
+
+            var (touches, impacts, rawSim) = await SimulateTransactionForFfmpegImpactAsync(cleanPkgs, upgradeOnly, token);
+            if (touches)
+            {
+                return new SystemPackageResult(false, pm, cleanPkgs, -2,
+                    $"Blocked OS package transaction because APT simulation showed it would modify FFmpeg / multimedia libraries: {string.Join("; ", impacts.Take(3))}. Manage FFmpeg exclusively via Smart FFmpeg Compatibility Manager.",
+                    rawSim);
+            }
+        }
 
         if (pm == SystemPackageManagerKind.Winget)
         {

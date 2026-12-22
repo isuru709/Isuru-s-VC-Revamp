@@ -27,7 +27,7 @@ public partial class BatchSubtitleItem : ObservableObject
     public BatchSubtitleItem(string videoPath) => VideoPath = videoPath;
 }
 
-public partial class SubtitleWorkspaceViewModel : ObservableObject
+public partial class SubtitleWorkspaceViewModel : ObservableObject, IDisposable
 {
     private readonly SecretStore secrets;
     private readonly OpenSubtitlesProvider openSubtitles;
@@ -758,6 +758,12 @@ public partial class SubtitleWorkspaceViewModel : ObservableObject
 
     [RelayCommand]
     private void CancelWork() => workCts?.Cancel();
+
+    public void Dispose()
+    {
+        try { workCts?.Cancel(); workCts?.Dispose(); } catch { }
+        workCts = null;
+    }
 
     // --- Subtitle Synchronization ---
     [RelayCommand]

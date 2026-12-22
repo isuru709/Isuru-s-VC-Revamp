@@ -17,6 +17,7 @@ public sealed class EncoderCapabilityService
     private readonly Func<string, CancellationToken, Task<string>> getFfmpegVersion;
     private readonly Func<string, CancellationToken, Task<HashSet<string>>> listFfmpegEncoders;
     private readonly FfmpegProbeRunner probeRunner;
+    private readonly bool useRealOutputBitDepthVerification;
     private readonly string cachePath;
     private readonly TimeSpan perEncoderTimeout;
     private readonly int maxParallelProbes;
@@ -38,6 +39,7 @@ public sealed class EncoderCapabilityService
         this.getFfmpegVersion = getFfmpegVersion ?? DefaultGetVersionAsync;
         this.listFfmpegEncoders = listFfmpegEncoders ?? DefaultListEncodersAsync;
         this.probeRunner = probeRunner ?? DefaultRunProbeAsync;
+        this.useRealOutputBitDepthVerification = probeRunner == null;
         this.cachePath = cachePath ?? DefaultCachePath();
         this.perEncoderTimeout = perEncoderTimeout ?? TimeSpan.FromSeconds(12);
         this.maxParallelProbes = Math.Clamp(maxParallelProbes, 1, 4);
@@ -288,13 +290,30 @@ public sealed class EncoderCapabilityService
             var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
             if (res10.ExitCode == 0)
             {
-                supports10 = true;
-                compatVerified = true;
-                if (isVvcOnly10)
+                bool verified10 = true;
+                if (useRealOutputBitDepthVerification)
                 {
-                    var legVvc = BuildProbeArgs(enc, Mode.Fast, 10, null, null, EncodingProfileMode.LegacyOriginal);
-                    var rLegVvc = await probeRunner(ffmpegPath, legVvc, perEncoderTimeout, token);
-                    legacyVerified = rLegVvc.ExitCode == 0;
+                    var outVer10 = await VerifyOutputBitDepthWithFfprobeAsync(ffmpegPath, args10, 10, ContainerForEncoder(enc), perEncoderTimeout, token);
+                    verified10 = outVer10.Ok;
+                    if (!outVer10.Ok && !string.IsNullOrWhiteSpace(outVer10.Reason))
+                        warning = string.IsNullOrWhiteSpace(warning) ? outVer10.Reason : $"{warning} {outVer10.Reason}";
+                }
+
+                if (verified10)
+                {
+                    supports10 = true;
+                    compatVerified = true;
+                    if (isVvcOnly10)
+                    {
+                        var legVvc = BuildProbeArgs(enc, Mode.Fast, 10, null, null, EncodingProfileMode.LegacyOriginal);
+                        var rLegVvc = await probeRunner(ffmpegPath, legVvc, perEncoderTimeout, token);
+                        legacyVerified = rLegVvc.ExitCode == 0;
+                    }
+                }
+                else if (isVvcOnly10)
+                {
+                    status = EncoderVerificationStatus.UnsupportedBitDepth;
+                    failReason = warning ?? "10-bit output verification failed.";
                 }
             }
             else if (isVvcOnly10)
@@ -309,7 +328,20 @@ public sealed class EncoderCapabilityService
         {
             var args12 = BuildProbeArgs(enc, Mode.Fast, 12, null, null, EncodingProfileMode.LegacyCompatible);
             var res12 = await probeRunner(ffmpegPath, args12, perEncoderTimeout, token);
-            supports12 = res12.ExitCode == 0;
+            if (res12.ExitCode == 0)
+            {
+                if (useRealOutputBitDepthVerification)
+                {
+                    var outVer12 = await VerifyOutputBitDepthWithFfprobeAsync(ffmpegPath, args12, 12, ContainerForEncoder(enc), perEncoderTimeout, token);
+                    supports12 = outVer12.Ok;
+                    if (!outVer12.Ok && !string.IsNullOrWhiteSpace(outVer12.Reason))
+                        warning = string.IsNullOrWhiteSpace(warning) ? outVer12.Reason : $"{warning} {outVer12.Reason}";
+                }
+                else
+                {
+                    supports12 = true;
+                }
+            }
         }
 
         if (supports8 || supports10 || supports12)
@@ -495,7 +527,7 @@ public sealed class EncoderCapabilityService
 
             if (devLegacyAny || devCompatAny)
             {
-                // Layer 9: Verify 10-bit separately per device using the verified profile
+                // Layer 9: Verify 10-bit separately per device using the verified profile + real ffprobe bit-depth check
                 bool supports10 = false;
                 if (EncodingPlan.Supports10Bit(enc))
                 {
@@ -504,10 +536,23 @@ public sealed class EncoderCapabilityService
                     var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
                     if (res10.ExitCode != 0 && pref10 == EncodingProfileMode.LegacyOriginal)
                     {
-                        var compat10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: devId, EncodingProfileMode.LegacyCompatible);
-                        res10 = await probeRunner(ffmpegPath, compat10, perEncoderTimeout, token);
+                        args10 = BuildProbeArgs(enc, Mode.Fast, 10, vaapiDevice: null, hardwareDeviceId: devId, EncodingProfileMode.LegacyCompatible);
+                        res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
                     }
-                    supports10 = res10.ExitCode == 0;
+                    if (res10.ExitCode == 0)
+                    {
+                        if (useRealOutputBitDepthVerification)
+                        {
+                            var outVer = await VerifyOutputBitDepthWithFfprobeAsync(ffmpegPath, args10, 10, ContainerForEncoder(enc), perEncoderTimeout, token);
+                            supports10 = outVer.Ok;
+                            if (!outVer.Ok && !string.IsNullOrWhiteSpace(outVer.Reason))
+                                warnings.Add($"{devName}: {outVer.Reason}");
+                        }
+                        else
+                        {
+                            supports10 = true;
+                        }
+                    }
                 }
 
                 usableDevices.Add(new UsableDeviceOption(devId, devName, vendor, true, supports10));
@@ -643,7 +688,7 @@ public sealed class EncoderCapabilityService
                 modeResults.Add(new ProfileCapabilityResult(Mode.Compress, 8, dev, true, EncoderVerificationStatus.Available, "CQP unsupported; minimal VAAPI RC verified.", EncodingProfileMode.LegacyCompatible, string.Join(' ', minArgs)));
             }
 
-            // Stage 7.3 Step 3: Probe 10-bit (p010le) independently per render node!
+            // Stage 7.3 Step 3: Probe 10-bit (p010le) independently per render node + real ffprobe bit-depth check!
             bool supports10 = false;
             if (EncodingPlan.Supports10Bit(enc))
             {
@@ -653,10 +698,23 @@ public sealed class EncoderCapabilityService
                 var res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
                 if (res10.ExitCode != 0 && cqpOk)
                 {
-                    var min10 = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: dev, pixelFormatOverride: "p010le");
-                    res10 = await probeRunner(ffmpegPath, min10, perEncoderTimeout, token);
+                    args10 = EncodingPlan.MinimalInitArgs(enc, vaapiDevice: dev, pixelFormatOverride: "p010le");
+                    res10 = await probeRunner(ffmpegPath, args10, perEncoderTimeout, token);
                 }
-                supports10 = res10.ExitCode == 0;
+                if (res10.ExitCode == 0)
+                {
+                    if (useRealOutputBitDepthVerification)
+                    {
+                        var outVer = await VerifyOutputBitDepthWithFfprobeAsync(ffmpegPath, args10, 10, ContainerForEncoder(enc), perEncoderTimeout, token);
+                        supports10 = outVer.Ok;
+                        if (!outVer.Ok && !string.IsNullOrWhiteSpace(outVer.Reason))
+                            warnings.Add($"{gpu.Vendor} ({Path.GetFileName(dev)}): {outVer.Reason}");
+                    }
+                    else
+                    {
+                        supports10 = true;
+                    }
+                }
             }
 
             var verifiedCmd = cqpOk && firstCqpCmd != null ? firstCqpCmd : string.Join(' ', minArgs);
@@ -941,6 +999,139 @@ public sealed class EncoderCapabilityService
             sb.AppendLine($"  • {c.EncoderId,-12} | {c.StatusDisplay,-28} | {c.BitDepthSummary,-18} | {c.DeviceName}{devs}{reason}{fix}");
         }
         return sb.ToString();
+    }
+
+    private static string ContainerForEncoder(Encoder enc) => enc.Id switch
+    {
+        "libvpx-vp9" => "webm",
+        "libaom-av1" or "libsvtav1" or "av1_nvenc" or "av1_amf" or "av1_qsv" or "av1_vaapi" => "mkv",
+        _ => "mkv"
+    };
+
+    /// <summary>
+    /// Stage 13: Encodes a tiny real output file and inspects it with ffprobe to confirm the
+    /// actual emitted codec, pixel format, bit depth, dimensions, and frame count match expectations.
+    /// Prevents silent bit-depth downconversion (e.g. requesting 12-bit yuv420p12le and getting yuv420p10le).
+    /// </summary>
+    public static async Task<(bool Ok, int ActualBitDepth, string PixelFormat, string CodecName, string? Reason)>
+        VerifyOutputBitDepthWithFfprobeAsync(
+            string ffmpegPath,
+            string[] probeArgs,
+            int expectedBitDepth,
+            string containerExt,
+            TimeSpan timeout,
+            CancellationToken token)
+    {
+        var dir = Path.GetDirectoryName(ffmpegPath) ?? "";
+        var ffprobePath = Path.Combine(dir, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+        if (!File.Exists(ffprobePath))
+            return (true, expectedBitDepth, "unprobed", "", null);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "isuru-bitdepth-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var outFile = Path.Combine(tempDir, "out." + containerExt.TrimStart('.'));
+            var argsList = probeArgs.ToList();
+            // Replace trailing "-f null -" with real file output
+            if (argsList.Count >= 3 && argsList[^3] == "-f" && argsList[^2] == "null" && argsList[^1] == "-")
+            {
+                argsList.RemoveRange(argsList.Count - 3, 3);
+            }
+            argsList.Insert(0, "-y");
+            argsList.Add(outFile);
+
+            var encRes = await DefaultRunProbeAsync(ffmpegPath, argsList.ToArray(), timeout, token);
+            if (encRes.ExitCode != 0 || !File.Exists(outFile) || new FileInfo(outFile).Length == 0)
+            {
+                return (false, 0, "", "",
+                    $"Real {expectedBitDepth}-bit file encode failed: {SummarizeError(encRes.Stderr, encRes.TimedOut)}");
+            }
+
+            var fpRes = await DefaultRunProbeAsync(
+                ffprobePath,
+                [
+                    "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_name,pix_fmt,bits_per_raw_sample,width,height,nb_read_frames",
+                    "-count_frames",
+                    "-show_entries", "format=duration",
+                    "-of", "json",
+                    outFile
+                ],
+                TimeSpan.FromSeconds(10),
+                token);
+
+            if (fpRes.ExitCode != 0 || string.IsNullOrWhiteSpace(fpRes.Stdout))
+                return (false, 0, "", "", $"ffprobe inspection failed on {expectedBitDepth}-bit output file.");
+
+            return ParseFfprobeBitDepthInspection(fpRes.Stdout, expectedBitDepth);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    public static (bool Ok, int ActualBitDepth, string PixelFormat, string CodecName, string? Reason)
+        ParseFfprobeBitDepthInspection(string ffprobeJson, int expectedBitDepth)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(ffprobeJson);
+            if (!doc.RootElement.TryGetProperty("streams", out var streams) || streams.ValueKind != JsonValueKind.Array || streams.GetArrayLength() == 0)
+                return (false, 0, "", "", "ffprobe returned no video streams.");
+
+            var st = streams[0];
+            var codec = st.TryGetProperty("codec_name", out var cp) ? (cp.GetString() ?? "") : "";
+            var pixFmt = st.TryGetProperty("pix_fmt", out var pf) ? (pf.GetString() ?? "") : "";
+            int width = st.TryGetProperty("width", out var wp) && wp.TryGetInt32(out var w) ? w : 0;
+            int height = st.TryGetProperty("height", out var hp) && hp.TryGetInt32(out var h) ? h : 0;
+            int frames = 0;
+            if (st.TryGetProperty("nb_read_frames", out var fp))
+            {
+                if (fp.ValueKind == JsonValueKind.String) int.TryParse(fp.GetString(), out frames);
+                else if (fp.ValueKind == JsonValueKind.Number) fp.TryGetInt32(out frames);
+            }
+            double duration = 0;
+            if (doc.RootElement.TryGetProperty("format", out var fmt) &&
+                fmt.TryGetProperty("duration", out var durProp) &&
+                durProp.ValueKind == JsonValueKind.String)
+            {
+                double.TryParse(durProp.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out duration);
+            }
+
+            if (width <= 0 || height <= 0 || (frames <= 0 && duration <= 0))
+                return (false, 0, pixFmt, codec, $"ffprobe reported invalid stream geometry/frames ({width}x{height}, frames={frames}, dur={duration:0.###}).");
+
+            int actualBits = InferBitDepthFromFfprobeStream(pixFmt,
+                st.TryGetProperty("bits_per_raw_sample", out var bps) ? bps.GetString() : null);
+
+            if (actualBits != expectedBitDepth)
+            {
+                return (false, actualBits, pixFmt, codec,
+                    $"Requested {expectedBitDepth}-bit output was actually encoded as {actualBits}-bit (codec={codec}, pix_fmt={pixFmt}).");
+            }
+
+            return (true, actualBits, pixFmt, codec, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, 0, "", "", $"Failed to parse ffprobe bit-depth JSON: {ex.Message}");
+        }
+    }
+
+    public static int InferBitDepthFromFfprobeStream(string? pixFmt, string? bitsPerRawSample)
+    {
+        var p = (pixFmt ?? "").Trim().ToLowerInvariant();
+        if (p.Contains("12le") || p.Contains("12be") || p.Contains("p012") || p.Contains("12p"))
+            return 12;
+        if (p.Contains("10le") || p.Contains("10be") || p.Contains("p010") || p.Contains("10p"))
+            return 10;
+        if (int.TryParse(bitsPerRawSample?.Trim(), out var parsed) && parsed is 8 or 10 or 12 or 16)
+            return parsed;
+        return !string.IsNullOrEmpty(p) ? 8 : 0;
     }
 
     private static string ComputeBinaryFingerprint(string ffmpegPath, string version)

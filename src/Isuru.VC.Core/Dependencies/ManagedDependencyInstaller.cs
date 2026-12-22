@@ -125,11 +125,80 @@ public sealed class ManagedDependencyInstaller
         return await InstallOrUpdateCoreNoLockAsync(tool, forceReinstall, onProgress, token);
     }
 
+    public sealed record FfmpegProtectionSnapshot(
+        string? ManifestActiveBuildId,
+        bool ManifestPreferSystem,
+        string? ActiveFfmpegPath,
+        string ActiveFfmpegSha256,
+        string? ActiveFfprobePath,
+        string ActiveFfprobeSha256,
+        string? PrivateFfmpegPath,
+        string PrivateFfmpegSha256,
+        string? PrivateFfprobePath,
+        string PrivateFfprobeSha256,
+        string? SystemFfmpegPath,
+        string SystemFfmpegSha256,
+        string? SystemFfprobePath,
+        string SystemFfprobeSha256,
+        string SystemMultimediaPackages);
+
+    public async Task<FfmpegProtectionSnapshot> CaptureFfmpegProtectionSnapshotAsync(CancellationToken token = default)
+    {
+        var manifest = FfmpegInstallationManifest.Load(registry.AppDataRoot);
+        var activeFf = Tools.Find("ffmpeg");
+        var activeFp = Tools.Find("ffprobe");
+        var privFf = registry.FindPrivateExecutable(ManagedMediaTool.Ffmpeg);
+        var privFp = registry.FindPrivateExecutable(ManagedMediaTool.Ffprobe);
+        var sysFf = registry.FindSystemExecutable(ManagedMediaTool.Ffmpeg);
+        var sysFp = registry.FindSystemExecutable(ManagedMediaTool.Ffprobe);
+        var pkgFp = await systemPkgManager.SnapshotSystemMultimediaPackagesAsync(token);
+
+        static string SafeSha(string? p) => !string.IsNullOrWhiteSpace(p) && File.Exists(p)
+            ? FfmpegInstallationService.ComputeFileSha256(p)
+            : "";
+
+        return new FfmpegProtectionSnapshot(
+            manifest.ActiveBuildId,
+            manifest.PreferSystemFfmpeg,
+            activeFf, SafeSha(activeFf),
+            activeFp, SafeSha(activeFp),
+            privFf, SafeSha(privFf),
+            privFp, SafeSha(privFp),
+            sysFf, SafeSha(sysFf),
+            sysFp, SafeSha(sysFp),
+            pkgFp);
+    }
+
+    public static string? VerifyFfmpegProtectionInvariant(FfmpegProtectionSnapshot before, FfmpegProtectionSnapshot after)
+    {
+        var diffs = new List<string>();
+        if (!string.Equals(before.ManifestActiveBuildId, after.ManifestActiveBuildId, StringComparison.Ordinal))
+            diffs.Add($"Manifest ActiveBuildId changed ({before.ManifestActiveBuildId} -> {after.ManifestActiveBuildId})");
+        if (before.ManifestPreferSystem != after.ManifestPreferSystem)
+            diffs.Add($"Manifest PreferSystemFfmpeg changed ({before.ManifestPreferSystem} -> {after.ManifestPreferSystem})");
+        if (!string.Equals(before.ActiveFfmpegPath, after.ActiveFfmpegPath, StringComparison.Ordinal) ||
+            !string.Equals(before.ActiveFfmpegSha256, after.ActiveFfmpegSha256, StringComparison.OrdinalIgnoreCase))
+            diffs.Add($"Active FFmpeg binary/hash changed ({before.ActiveFfmpegPath} -> {after.ActiveFfmpegPath})");
+        if (!string.Equals(before.ActiveFfprobePath, after.ActiveFfprobePath, StringComparison.Ordinal) ||
+            !string.Equals(before.ActiveFfprobeSha256, after.ActiveFfprobeSha256, StringComparison.OrdinalIgnoreCase))
+            diffs.Add($"Active FFprobe binary/hash changed ({before.ActiveFfprobePath} -> {after.ActiveFfprobePath})");
+        if (!string.Equals(before.PrivateFfmpegSha256, after.PrivateFfmpegSha256, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(before.PrivateFfprobeSha256, after.PrivateFfprobeSha256, StringComparison.OrdinalIgnoreCase))
+            diffs.Add("Private FFmpeg/FFprobe binary hash changed");
+        if (!string.Equals(before.SystemFfmpegSha256, after.SystemFfmpegSha256, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(before.SystemFfprobeSha256, after.SystemFfprobeSha256, StringComparison.OrdinalIgnoreCase))
+            diffs.Add("System FFmpeg/FFprobe binary hash changed");
+        if (!string.Equals(before.SystemMultimediaPackages, after.SystemMultimediaPackages, StringComparison.Ordinal))
+            diffs.Add("System FFmpeg/libav* package versions changed");
+        return diffs.Count > 0 ? string.Join("; ", diffs) : null;
+    }
+
     /// <summary>
     /// Top-level "Update All Tools" workflow.
-    /// Strictly excludes FFmpeg and FFprobe at the core service level, respects dependency ordering
-    /// (Python before ffsubsync; mpv before uosc/thumbfast), continues independent tools on partial failure,
-    /// and never claims full success if any tool failed.
+    /// Strictly excludes FFmpeg and FFprobe at the core service level, blocks any OS package
+    /// transaction that would touch FFmpeg/libav*, snapshots private & system binary hashes before/after,
+    /// respects dependency ordering (Python before ffsubsync; mpv before uosc/thumbfast), continues
+    /// independent tools on partial failure, and never claims full success if any tool failed.
     /// </summary>
     public async Task<UpdateAllSummary> UpdateAllNonFfmpegToolsAsync(
         bool includeOptionalFfsubsync = true,
@@ -138,10 +207,8 @@ public sealed class ManagedDependencyInstaller
     {
         using var lease = opLock.AcquireUpdateLease("Update All Tools");
 
-        // Snapshot FFmpeg & FFprobe identity BEFORE Update All to guarantee invariance (private & system)
-        var ffBefore = FfmpegInstallationManifest.Load(registry.AppDataRoot).ActiveBuildId;
-        var ffPathBefore = Tools.Find("ffmpeg");
-        var fpPathBefore = Tools.Find("ffprobe");
+        // Stage 11: Deep pre-snapshot of private + system FFmpeg/FFprobe paths, SHA-256 hashes, and OS multimedia packages
+        var snapBefore = await CaptureFfmpegProtectionSnapshotAsync(token);
 
         var results = new List<ManagedToolOperationResult>();
         var plan = new List<string> { "yt-dlp", "deno", "mpv" };
@@ -204,17 +271,14 @@ public sealed class ManagedDependencyInstaller
             onProgress?.Invoke(new UpdateAllProgress(idx, total, r.DisplayName, 100, $"{r.DisplayName}: {r.Outcome}"));
         }
 
-        // Explicitly append FFmpeg and FFprobe exclusion entries and assert invariance
-        var ffAfter = FfmpegInstallationManifest.Load(registry.AppDataRoot).ActiveBuildId;
-        var ffPathAfter = Tools.Find("ffmpeg");
-        var fpPathAfter = Tools.Find("ffprobe");
-        if (!string.Equals(ffBefore, ffAfter, StringComparison.Ordinal) ||
-            !string.Equals(ffPathBefore, ffPathAfter, StringComparison.Ordinal) ||
-            !string.Equals(fpPathBefore, fpPathAfter, StringComparison.Ordinal))
-            throw new InvalidOperationException("Invariant violation: FFmpeg/FFprobe active installation changed during Update All.");
+        // Explicitly append FFmpeg and FFprobe exclusion entries and assert deep hash + package invariance
+        var snapAfter = await CaptureFfmpegProtectionSnapshotAsync(token);
+        var violation = VerifyFfmpegProtectionInvariant(snapBefore, snapAfter);
+        if (violation != null)
+            throw new InvalidOperationException($"Invariant violation: FFmpeg/FFprobe state changed during Update All: {violation}");
 
-        results.Add(new ManagedToolOperationResult("ffmpeg", "FFmpeg", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system)."));
-        results.Add(new ManagedToolOperationResult("ffprobe", "FFprobe", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system)."));
+        results.Add(new ManagedToolOperationResult("ffmpeg", "FFmpeg", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system hashes verified unchanged)."));
+        results.Add(new ManagedToolOperationResult("ffprobe", "FFprobe", true, "Excluded", "", "Managed exclusively by Smart FFmpeg Compatibility Manager (private & system hashes verified unchanged)."));
 
         bool allOk = !cancelled && results.All(x => x.Success || x.Outcome is "Skipped" or "Excluded");
         var summaryLines = results.Select(x => $"{x.DisplayName} — {x.Outcome}{(string.IsNullOrWhiteSpace(x.Message) ? "" : $" ({x.Message})")}");
@@ -278,7 +342,7 @@ public sealed class ManagedDependencyInstaller
             if (pm != SystemPackageManagerKind.None && systemPkgManager.ResolvePackageNames(tool, pm).Length > 0)
             {
                 onProgress?.Invoke(20, $"Installing/updating system {name} via {pm}…");
-                var sysPkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: current.ActiveSource == ToolInstallSource.System && !forceReinstall, token);
+                var sysPkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: current.ActiveSource == ToolInstallSource.System && !forceReinstall, token, blockIfTouchesFfmpeg: true);
                 var afterSys = await registry.ResolveAndValidateAsync(tool, token);
                 if (sysPkgRes.Success && afterSys.Status == ManagedToolStatus.Installed)
                 {
@@ -312,7 +376,7 @@ public sealed class ManagedDependencyInstaller
                     }
 
                     onProgress?.Invoke(30, $"Installing/updating {name} via system package manager ({pm})…");
-                    var pkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: false, token);
+                    var pkgRes = await systemPkgManager.InstallOrUpgradeToolAsync(tool, upgradeOnly: false, token, blockIfTouchesFfmpeg: true);
                     var postCheck = await registry.ResolveAndValidateAsync(tool, token);
                     if (pkgRes.Success && postCheck.Status == ManagedToolStatus.Installed)
                     {

@@ -30,21 +30,30 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
 
     public IReadOnlyList<FfmpegUpdateModeOption> UpdateModes { get; } =
     [
-        new(FfmpegUpdateMode.SmartCompatible, "Smart Compatible (Default)", "Selects the best verified FFmpeg build (System or Private) that preserves your GPU encoders and drivers."),
-        new(FfmpegUpdateMode.LatestStable, "Latest Stable (Validated)", "Prioritizes the newest official stable FFmpeg release (e.g. BtbN / Gyan latest stable) after runtime verification."),
-        new(FfmpegUpdateMode.MaximumHardwareSupport, "Maximum Hardware Support", "Prioritizes whichever build unlocks the most verified GPU encoders on your hardware (Intel/AMD/NVIDIA)."),
-        new(FfmpegUpdateMode.CustomPrivateImport, "Custom Private Import", "Prioritizes your imported custom FFmpeg + FFprobe build inside the private store."),
-        new(FfmpegUpdateMode.LegacyCompatibility, "Legacy Compatibility (Advanced — Security Warning)", "Prioritizes older compatibility branches (6.x/7.x) for aging GPU drivers and legacy flags with explicit security warnings.")
+        new(FfmpegUpdateMode.SmartCompatible, "Smart Compatible (Default)", "Selects the best verified FFmpeg build (System or Private) that preserves per-device GPU encoders and drivers."),
+        new(FfmpegUpdateMode.LatestStable, "Latest Stable (Validated)", "Prioritizes the highest semantic stable FFmpeg release (e.g. BtbN / Gyan latest stable) after runtime validation."),
+        new(FfmpegUpdateMode.MaximumHardwareSupport, "Maximum Hardware Support", "Prioritizes whichever build unlocks the most verified per-device GPU capabilities (Intel/AMD/NVIDIA)."),
+        new(FfmpegUpdateMode.CustomPrivateImport, "Custom Private Import", "Strictly prioritizes your user-imported custom FFmpeg + FFprobe build(s) inside the private store."),
+        new(FfmpegUpdateMode.LegacyCompatibility, "Legacy Compatibility (Advanced — Security Warning)", "Prioritizes older compatibility branches (6.x/7.x) and verified unchanged legacy 48-preset execution with explicit security warnings.")
     ];
 
     public ObservableCollection<FfmpegCandidate> Candidates { get; } = [];
+    public ObservableCollection<FfmpegProviderDiagnostic> ProviderDiagnostics { get; } = [];
     public ObservableCollection<FfmpegHistoryEntry> History { get; } = [];
     public ObservableCollection<string> Badges { get; } = [];
 
     [ObservableProperty] private FfmpegUpdateModeOption selectedUpdateMode;
-    [ObservableProperty] private FfmpegCandidate? selectedCandidate;
+
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsIdle))]
+    [NotifyPropertyChangedFor(nameof(CanInstallSelected), nameof(CanTestSelected))]
+    private FfmpegCandidate? selectedCandidate;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanUpdateToRecommended))]
+    private FfmpegCandidate? recommendedCandidate;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsIdle), nameof(CanUpdateToRecommended), nameof(CanInstallSelected), nameof(CanTestSelected))]
     private bool isBusy;
     [ObservableProperty] private FfmpegOperationStage currentStage = FfmpegOperationStage.Idle;
     [ObservableProperty] private string stageLabel = "Idle";
@@ -59,12 +68,20 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
     [ObservableProperty] private string detectedGpusSummary = "Detecting…";
     [ObservableProperty] private string driverVersionsSummary = "Detecting…";
     [ObservableProperty] private string compatibleEncoderSummary = "0 verified";
-    [ObservableProperty] private string recommendedCandidateSummary = "Run 'Detect Best Compatible Build' or 'Check for Updates'";
+    [ObservableProperty] private string recommendedCandidateSummary = "Run 'Detect Best Build' or 'Auto-Search & Test Best'";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasProviderDiagnostics))]
+    private string providerDiagnosticsSummary = "";
+    [ObservableProperty] private string autoSearchPlanSummary = "";
     [ObservableProperty] private string lastVerifiedText = "Not yet verified";
     [ObservableProperty] private bool canRestorePrevious;
     [ObservableProperty] private bool isFfmpegMissing;
 
     public bool IsIdle => !IsBusy;
+    public bool HasProviderDiagnostics => !string.IsNullOrWhiteSpace(ProviderDiagnosticsSummary);
+    public bool CanUpdateToRecommended => IsIdle && RecommendedCandidate is { IsEligible: true };
+    public bool CanInstallSelected => IsIdle && SelectedCandidate is { IsEligible: true };
+    public bool CanTestSelected => IsIdle && SelectedCandidate != null;
     public MachineCompatibilityProfile? LatestProfile { get; private set; }
     public FfmpegInstallation? ActiveInstallation { get; private set; }
 
@@ -112,32 +129,68 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         MachineCompatibilityProfile profile,
         FfmpegUpdateModeOption modeOption)
     {
-        var ranked = FfmpegCompatibilityService.RankCandidates(rawCandidates, profile, modeOption.Mode);
+        // Always merge persisted validation results before ranking!
+        var valCache = new FfmpegCandidateValidationCache(installService.AppDataDir);
+        var hydrated = valCache.MergeIntoCandidates(rawCandidates, profile);
+        lastRawCandidates = hydrated;
 
+        var ranked = FfmpegCompatibilityService.RankCandidates(hydrated, profile, modeOption.Mode);
+
+        var prevSelectedId = SelectedCandidate?.BuildId;
         Candidates.Clear();
         foreach (var c in ranked) Candidates.Add(c);
-        SelectedCandidate = Candidates.FirstOrDefault(c => c.Confidence != FfmpegCompatibilityConfidence.Incompatible) ?? Candidates.FirstOrDefault();
 
-        if (modeOption.Mode == FfmpegUpdateMode.CustomPrivateImport &&
-            (SelectedCandidate == null || !SelectedCandidate.Channel.Equals("Custom", StringComparison.OrdinalIgnoreCase)))
-        {
-            RecommendedCandidateSummary = "Custom Private Import mode selected: click 'Import Custom FFmpeg Folder' to add and activate your own FFmpeg + FFprobe pair.";
-            SetStage(FfmpegOperationStage.Completed, RecommendedCandidateSummary);
-            return;
-        }
+        // Stage 6: STRICTLY separate RecommendedCandidate (always eligible or null — NEVER incompatible!) from SelectedCandidate
+        RecommendedCandidate = FfmpegCompatibilityService.GetRecommendedCandidate(ranked);
+        SelectedCandidate = (prevSelectedId != null ? Candidates.FirstOrDefault(c => c.BuildId == prevSelectedId) : null)
+                            ?? RecommendedCandidate;
 
-        if (SelectedCandidate != null)
+        var plan = FfmpegUpdateService.PlanBoundedAutoSearch(hydrated, profile, modeOption.Mode);
+        AutoSearchPlanSummary = plan.Shortlist.Count > 0 ? plan.Summary : "All top eligible candidates are already validated.";
+
+        RecommendedCandidateSummary = FfmpegCompatibilityService.ExplainModeSelection(modeOption.Mode, RecommendedCandidate, ranked, profile);
+
+        if (RecommendedCandidate != null)
         {
-            RecommendedCandidateSummary = $"Best for '{modeOption.Label}': {SelectedCandidate.Provider} • {SelectedCandidate.Version} ({SelectedCandidate.Channel}) — {SelectedCandidate.Confidence} confidence • {SelectedCandidate.RecommendationNote}";
             if (!Badges.Contains("Recommended")) Badges.Add("Recommended");
-            if (!SelectedCandidate.IsPackageManaged && !string.Equals(SelectedCandidate.Version, ActiveFfmpegVersion, StringComparison.OrdinalIgnoreCase) && !Badges.Contains("Update available"))
+            if (!RecommendedCandidate.IsPackageManaged &&
+                !RecommendedCandidate.IsInstalledLocally &&
+                !string.Equals(RecommendedCandidate.Version, ActiveFfmpegVersion, StringComparison.OrdinalIgnoreCase) &&
+                !Badges.Contains("Update available"))
                 Badges.Add("Update available");
-            SetStage(FfmpegOperationStage.Completed, $"Detected best build for {modeOption.Label}: {SelectedCandidate.Provider} {SelectedCandidate.Version} ({Candidates.Count} candidate(s) evaluated).");
+            SetStage(FfmpegOperationStage.Completed,
+                $"Best for {modeOption.Label}: {RecommendedCandidate.Provider} {RecommendedCandidate.Version} ({RecommendedCandidate.VerificationStatusLabel}; {Candidates.Count} candidate(s) evaluated).");
         }
         else
         {
-            RecommendedCandidateSummary = $"No compatible candidate found for '{modeOption.Label}'; current working installation retained.";
             SetStage(FfmpegOperationStage.Completed, RecommendedCandidateSummary);
+        }
+    }
+
+    private void PersistValidationIntoCandidates(FfmpegCandidate target, FfmpegValidationReport report)
+    {
+        if (LatestProfile != null)
+            new FfmpegCandidateValidationCache(installService.AppDataDir).Save(target, LatestProfile, report);
+
+        if (lastRawCandidates.Count == 0) return;
+        var list = lastRawCandidates.ToList();
+        int idx = list.FindIndex(c => string.Equals(c.BuildId, target.BuildId, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0)
+        {
+            var verStatus = !report.Passed
+                ? FfmpegVerificationStatus.FailedRuntimeValidation
+                : report.VerifiedGpuEncoders.Count > 0
+                    ? FfmpegVerificationStatus.VerifiedHardwareCompatible
+                    : FfmpegVerificationStatus.VerifiedCompatible;
+            list[idx] = list[idx] with
+            {
+                ValidationResult = report,
+                VerificationStatus = verStatus,
+                AvailableEncoders = report.VerifiedCpuEncoders.Concat(report.VerifiedGpuEncoders).Distinct(StringComparer.Ordinal).ToArray()
+            };
+            lastRawCandidates = list;
+            if (LatestProfile != null)
+                ApplyModeRanking(lastRawCandidates, LatestProfile, SelectedUpdateMode);
         }
     }
 
@@ -253,13 +306,22 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         ReplaceCts();
         try
         {
-            SetStage(FfmpegOperationStage.DiscoveringCandidates, "Querying official trusted FFmpeg sources (ffmpeg.org / BtbN / Gyan / distro)…");
+            SetStage(FfmpegOperationStage.DiscoveringCandidates, "Querying system, private, custom, and ffmpeg.org-listed build providers (BtbN / Gyan)…");
             ActiveInstallation = await installService.ResolveActiveAsync(forceRefresh: true, opCts!.Token);
             LatestProfile = await FfmpegCompatibilityService.CollectMachineProfileAsync(ActiveInstallation, LatestProfile?.ExistingWorkingEncoders, opCts.Token);
 
-            var raw = await discoveryService.DiscoverTrustedCandidatesAsync(LatestProfile, opCts.Token, installService.AppDataDir);
-            lastRawCandidates = raw;
-            ApplyModeRanking(raw, LatestProfile, SelectedUpdateMode);
+            var detailed = await discoveryService.DiscoverTrustedCandidatesDetailedAsync(LatestProfile, opCts.Token, installService.AppDataDir, forceRefresh: false);
+            ProviderDiagnostics.Clear();
+            foreach (var d in detailed.ProviderDiagnostics) ProviderDiagnostics.Add(d);
+
+            var notices = detailed.ProviderDiagnostics
+                .Where(d => !d.Success || d.ErrorKind == FfmpegDiscoveryErrorKind.OfflineFallback || d.FromCache)
+                .Select(d => $"{d.Provider}: {d.Message}")
+                .ToList();
+            ProviderDiagnosticsSummary = notices.Count > 0 ? string.Join(" | ", notices) : "";
+
+            lastRawCandidates = detailed.Candidates;
+            ApplyModeRanking(lastRawCandidates, LatestProfile, SelectedUpdateMode);
             log(StatusMessage);
             setStatus(StatusMessage);
         }
@@ -272,6 +334,45 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         {
             IsBusy = false;
         }
+    }
+
+    [RelayCommand]
+    public async Task AutoSearchBestBuild()
+    {
+        if (IsBusy) return;
+        if (lastRawCandidates.Count == 0 || LatestProfile == null)
+            await CheckForUpdatesAsync();
+        if (LatestProfile == null) return;
+
+        IsBusy = true;
+        OperationProgress = 0;
+        ReplaceCts();
+        try
+        {
+            var result = await updateService.AutoSearchBestCandidateAsync(
+                lastRawCandidates,
+                LatestProfile,
+                SelectedUpdateMode.Mode,
+                latestBaseline,
+                maxRemoteDownloads: 2,
+                includeRemoteDownloads: true,
+                onPlanReady: plan => AutoSearchPlanSummary = plan.Summary,
+                onStage: SetStage,
+                onDownloadProgress: p => OperationProgress = p,
+                token: opCts!.Token);
+
+            lastRawCandidates = result.RankedCandidates;
+            ApplyModeRanking(lastRawCandidates, LatestProfile, SelectedUpdateMode);
+            SetStage(result.Cancelled ? FfmpegOperationStage.Failed : FfmpegOperationStage.Completed, result.Summary);
+            setStatus(result.Summary);
+            log("FFmpeg auto-search: " + result.Summary);
+        }
+        catch (Exception ex)
+        {
+            SetStage(FfmpegOperationStage.Failed, "Auto-search error: " + ex.Message);
+            log(StatusMessage);
+        }
+        finally { IsBusy = false; }
     }
 
     [RelayCommand]
@@ -296,8 +397,13 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
             LatestProfile = await FfmpegCompatibilityService.CollectMachineProfileAsync(ActiveInstallation, ActiveInstallation.VerifiedWorkingEncoders, opCts.Token);
             RefreshSummaryFields();
 
+            // Persist validation into matching candidate if present in raw list!
+            var matchingCand = lastRawCandidates.FirstOrDefault(c => string.Equals(c.BuildId, active.BuildId, StringComparison.OrdinalIgnoreCase));
+            if (matchingCand != null)
+                PersistValidationIntoCandidates(matchingCand, latestBaseline);
+
             if (latestBaseline.Passed)
-                SetStage(FfmpegOperationStage.Completed, $"Current FFmpeg {ActiveInstallation.ShortVersion} passed full baseline validation ({latestBaseline.VerifiedCpuEncoders.Count} CPU, {latestBaseline.VerifiedGpuEncoders.Count} GPU encoders).");
+                SetStage(FfmpegOperationStage.Completed, $"Current FFmpeg {ActiveInstallation.ShortVersion} passed full baseline validation ({latestBaseline.VerifiedCpuEncoders.Count} CPU, {latestBaseline.VerifiedGpuEncoders.Count} GPU encoders; {latestBaseline.BitDepthVerificationSummary ?? "8-bit verified"}).");
             else
                 SetStage(FfmpegOperationStage.Failed, "Baseline validation failed: " + string.Join("; ", latestBaseline.FailedChecks));
 
@@ -318,46 +424,87 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         if (IsBusy) return;
         if (Candidates.Count == 0)
             await CheckForUpdatesAsync();
-        if (SelectedCandidate != null)
-            await RunCandidateOperationAsync(testOnly: false);
+        if (RecommendedCandidate != null)
+            await RunCandidateOperationAsync(RecommendedCandidate, testOnly: false);
+        else
+            StatusMessage = "No eligible FFmpeg candidate available for the selected mode.";
     }
 
     [RelayCommand]
-    public Task DownloadAndTestSelected() => RunCandidateOperationAsync(testOnly: true);
+    public Task DownloadAndTestSelected() => RunCandidateOperationAsync(SelectedCandidate, testOnly: true);
+
+    [RelayCommand]
+    public Task InstallSelectedBuild() => RunCandidateOperationAsync(SelectedCandidate, testOnly: false);
 
     [RelayCommand]
     public async Task UpdateToRecommended()
     {
-        // Clicking Update when no private FFmpeg exists starts discovery and installation automatically!
-        if (SelectedCandidate == null)
+        if (RecommendedCandidate == null)
             await CheckForUpdatesAsync();
-        if (SelectedCandidate != null)
-            await RunCandidateOperationAsync(testOnly: false);
+        if (RecommendedCandidate != null)
+            await RunCandidateOperationAsync(RecommendedCandidate, testOnly: false);
+        else
+            StatusMessage = "No eligible recommended FFmpeg candidate available for the selected update mode.";
     }
 
-    private async Task RunCandidateOperationAsync(bool testOnly)
+    private async Task RunCandidateOperationAsync(FfmpegCandidate? target, bool testOnly)
     {
         if (IsBusy) return;
-        if (SelectedCandidate == null)
+        if (target == null)
         {
-            StatusMessage = "Click 'Detect Best Build' first to discover trusted FFmpeg candidates.";
+            StatusMessage = "Click 'Detect Best Build' first to discover FFmpeg candidates.";
             return;
         }
 
-        // If the best candidate for the selected Update Mode is the verified System FFmpeg pair, activate/update it directly!
-        if (SelectedCandidate.IsPackageManaged)
+        if (!testOnly && !target.IsEligible)
         {
-            if (testOnly)
-                await TestCurrentInstallation();
-            else
-                await SwitchToSystemFfmpeg();
+            SetStage(FfmpegOperationStage.Failed, $"Cannot install/activate ineligible build '{target.BuildId}': {target.EligibilityReason}");
             return;
         }
 
-        // If the selected candidate is an already-imported Custom build, switch to Private cleanly!
-        if (SelectedCandidate.Channel.Equals("Custom", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(SelectedCandidate.DownloadUrl))
+        // Stage 7 & 9 fix: Local / System / Custom candidates test THEIR OWN binaries and activate by EXACT BuildId!
+        if (target.IsPackageManaged || target.IsInstalledLocally || string.IsNullOrWhiteSpace(target.DownloadUrl))
         {
-            await SwitchToPrivateFfmpeg();
+            IsBusy = true;
+            OperationProgress = 0;
+            ReplaceCts();
+            try
+            {
+                if (testOnly)
+                {
+                    SetStage(FfmpegOperationStage.TestingExecutable, $"Validating exact candidate '{target.BuildId}' ({target.Provider} {target.Version})…");
+                    var rep = await updateService.ValidateLocalCandidateAsync(target, LatestProfile, SetStage, opCts!.Token);
+                    PersistValidationIntoCandidates(target, rep);
+                    if (rep.Passed)
+                        SetStage(FfmpegOperationStage.Completed, $"Candidate '{target.BuildId}' passed validation ({rep.VerifiedCpuEncoders.Count} CPU, {rep.VerifiedGpuEncoders.Count} GPU encoders; {rep.BitDepthVerificationSummary ?? "verified"}).");
+                    else
+                        SetStage(FfmpegOperationStage.Failed, $"Candidate '{target.BuildId}' failed validation: {string.Join("; ", rep.FailedChecks)}");
+                    setStatus(StatusMessage);
+                    log("FFmpeg candidate test: " + StatusMessage);
+                }
+                else
+                {
+                    var res = target.IsPackageManaged
+                        ? await rollbackService.SwitchToSystemFfmpegAsync(SetStage, opCts!.Token)
+                        : await rollbackService.ActivateInstallationByIdAsync(target.BuildId, SetStage, opCts!.Token);
+                    SetStage(res.FinalStage, res.Message);
+                    setStatus(res.Message);
+                    log("FFmpeg activation: " + res.Message);
+                    if (res.Success)
+                    {
+                        ActiveInstallation = res.ActiveInstallation;
+                        latestBaseline = null;
+                        await onFfmpegChangedAsync();
+                        RefreshSummaryFields();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SetStage(FfmpegOperationStage.Failed, ex.Message);
+                log("FFmpeg operation error: " + ex.Message);
+            }
+            finally { IsBusy = false; }
             return;
         }
 
@@ -375,13 +522,27 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
             }
 
             var res = await updateService.DownloadTestAndActivateAsync(
-                SelectedCandidate,
+                target,
                 latestBaseline,
                 testOnly: testOnly,
                 allowCapabilityRegression: false,
                 onStage: SetStage,
                 onDownloadProgress: p => OperationProgress = p,
-                token: opCts!.Token);
+                token: opCts!.Token,
+                profileForCache: LatestProfile);
+
+            // Stage 7: Persist candidate validation results back into raw candidates + cache and re-rank immediately!
+            if (res.CandidateValidation != null)
+            {
+                PersistValidationIntoCandidates(target, res.CandidateValidation);
+            }
+            else if (!res.Success)
+            {
+                var syntheticFail = new FfmpegValidationReport(
+                    false, null, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+                    [], [], [res.Message], [], DateTimeOffset.UtcNow);
+                PersistValidationIntoCandidates(target, syntheticFail);
+            }
 
             SetStage(res.FinalStage, res.Message);
             setStatus(res.Message);
@@ -591,13 +752,15 @@ public partial class FfmpegCompatibilityViewModel : ObservableObject, IDisposabl
         sb.AppendLine($"Driver Versions   : {DriverVersionsSummary}");
         sb.AppendLine($"Working Encoders  : {CompatibleEncoderSummary}");
         sb.AppendLine($"Recommended Build : {RecommendedCandidateSummary}");
+        if (HasProviderDiagnostics)
+            sb.AppendLine($"Provider Notices  : {ProviderDiagnosticsSummary}");
         sb.AppendLine();
-        sb.AppendLine("--- Discovered Trusted Candidates ---");
+        sb.AppendLine("--- Discovered FFmpeg Candidates ---");
         if (Candidates.Count == 0) sb.AppendLine("  (None queried yet)");
         else
         {
             foreach (var c in Candidates)
-                sb.AppendLine($"  • {c.Provider} | {c.Version} ({c.Channel}) | {c.OperatingSystemName}/{c.Architecture} | {c.Confidence} | {c.IntegrityLabel} | {c.RecommendationNote}");
+                sb.AppendLine($"  • [{c.BuildId}] {c.Provider} | {c.Version} ({c.Channel}, {c.PackagingKind}) | {c.VerificationStatusLabel} | {c.EligibilityDisplay} | {c.DownloadSizeDisplay} | {c.IntegrityLabel} | {c.RecommendationNote}");
         }
         return sb.ToString();
     }

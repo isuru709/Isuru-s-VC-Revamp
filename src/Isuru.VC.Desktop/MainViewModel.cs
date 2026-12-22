@@ -503,7 +503,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SaveSettings();
     }
 
-    partial void OnSelectedProfileModeChanged(EncodingProfileMode value) => SaveSettings();
+    partial void OnSelectedProfileModeChanged(EncodingProfileMode value)
+    {
+        // Stage 15: Refresh compatibility warnings, bit-depth hints, and preflight state
+        // without dropping verified hardware capabilities or disturbing any running job!
+        OnPropertyChanged(nameof(CompatibilityWarning));
+        OnPropertyChanged(nameof(HasCompatibilityWarning));
+        OnPropertyChanged(nameof(ProfileCompatibilityWarning));
+        OnPropertyChanged(nameof(HasProfileCompatibilityWarning));
+        OnPropertyChanged(nameof(CanStartConversion));
+        OnPropertyChanged(nameof(CanToggle10Bit));
+        OnPropertyChanged(nameof(TenBitHint));
+        OnPropertyChanged(nameof(ModeSummary));
+        if (!IsConverting && Encoder != null)
+            RefreshAvailableGpuDevicesForEncoder(Encoder);
+        SaveSettings();
+    }
 
     private void OnDependencyStateChanged(DependencyChangedEvent evt)
     {
@@ -1226,8 +1241,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void StopPlayer() => Player.StopPlayer();
     public void Dispose()
     {
-        try { conversionCts?.Cancel(); } catch { }
-        try { downloadCts?.Cancel(); } catch { }
+        try { conversionCts?.Cancel(); conversionCts?.Dispose(); } catch { }
+        try { downloadCts?.Cancel(); downloadCts?.Dispose(); } catch { }
+        Subtitles.Dispose();
         Hardware.Dispose();
         FfmpegCompatibility.Dispose();
         Plugins.Dispose();

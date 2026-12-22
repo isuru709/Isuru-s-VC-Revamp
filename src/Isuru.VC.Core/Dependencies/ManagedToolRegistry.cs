@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -90,6 +91,7 @@ public static class SystemUtilityResolver
         "id",
         "groups",
         "dpkg",
+        "dpkg-query",
         "rpm",
         "pacman",
         "apt-get",
@@ -151,6 +153,7 @@ public sealed class ManagedToolRegistry
     public string AppDataRoot { get; }
     public DependencyResolutionMode ResolutionMode { get; set; } = DependencyResolutionMode.HybridAutomatic;
     private readonly IReadOnlyList<string>? systemSearchDirectoriesOverride;
+    private readonly ConcurrentDictionary<string, (bool Ok, string VersionLine, string? Error)> runtimeProbeCache = new(StringComparer.Ordinal);
 
     public ManagedToolRegistry(
         string? appDataRoot = null,
@@ -161,6 +164,8 @@ public sealed class ManagedToolRegistry
         ResolutionMode = resolutionMode;
         this.systemSearchDirectoriesOverride = systemSearchDirectoriesOverride;
     }
+
+    public void ClearRuntimeProbeCache() => runtimeProbeCache.Clear();
 
     public static void SetDefault(ManagedToolRegistry registry) => Default = registry;
 
@@ -325,45 +330,144 @@ public sealed class ManagedToolRegistry
     /// <summary>
     /// Fast synchronous resolution honoring the configured DependencyResolutionMode
     /// (HybridAutomatic default, PrivateOnly, or SystemPreferred).
-    /// Performs basic architecture/permission sanity checks so broken private binaries
-    /// can immediately fall back to a trusted system executable in HybridAutomatic mode.
+    /// Stage 12: Verifies both binary architecture AND cached runtime execution (keyed by path+length+mtime)
+    /// across Private and ALL trusted system directories so a binary with a valid ELF/PE header that
+    /// fails at runtime (e.g. missing shared library or non-zero exit) immediately falls back cleanly!
     /// </summary>
     public string? FindExecutable(ManagedMediaTool tool, DependencyResolutionMode? modeOverride = null)
     {
         var mode = modeOverride ?? ResolutionMode;
 
         if (mode == DependencyResolutionMode.PrivateOnly)
-            return FindPrivateExecutable(tool);
+        {
+            var privOnly = FindPrivateExecutable(tool);
+            return privOnly != null && IsExecutableRuntimeValidCached(tool, privOnly) ? privOnly : null;
+        }
 
         if (mode == DependencyResolutionMode.SystemPreferred)
         {
-            var sysFirst = FindSystemExecutable(tool);
-            if (sysFirst != null && ValidateBinaryArchitecture(sysFirst).Ok)
-                return sysFirst;
+            foreach (var sysCand in EnumerateSystemExecutables(tool))
+            {
+                if (IsExecutableRuntimeValidCached(tool, sysCand))
+                    return sysCand;
+            }
             var privFallback = FindPrivateExecutable(tool);
-            if (privFallback != null && ValidateBinaryArchitecture(privFallback).Ok)
+            if (privFallback != null && IsExecutableRuntimeValidCached(tool, privFallback))
                 return privFallback;
             return null;
         }
 
-        // HybridAutomatic (default): prefer valid private executable, fall back to trusted system executable.
+        // HybridAutomatic (default): prefer runtime-verified private executable, fall back across ALL trusted system directories.
         var priv = FindPrivateExecutable(tool);
-        if (priv != null && ValidateBinaryArchitecture(priv).Ok)
+        if (priv != null && IsExecutableRuntimeValidCached(tool, priv))
             return priv;
 
-        var sys = FindSystemExecutable(tool);
-        if (sys != null && ValidateBinaryArchitecture(sys).Ok)
-            return sys;
+        foreach (var sysCand in EnumerateSystemExecutables(tool))
+        {
+            if (IsExecutableRuntimeValidCached(tool, sysCand))
+                return sysCand;
+        }
 
         return null;
+    }
+
+    public bool IsExecutableRuntimeValidCached(ManagedMediaTool tool, string exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return false;
+        if (!ValidateBinaryArchitecture(exePath).Ok) return false;
+
+        var key = BuildRuntimeProbeCacheKey(tool, exePath);
+        if (runtimeProbeCache.TryGetValue(key, out var cached))
+            return cached.Ok;
+
+        var probed = ProbeToolVersionSync(tool, exePath);
+        runtimeProbeCache[key] = probed;
+        return probed.Ok;
+    }
+
+    private static string BuildRuntimeProbeCacheKey(ManagedMediaTool tool, string exePath)
+    {
+        try
+        {
+            var full = Path.GetFullPath(exePath);
+            var fi = new FileInfo(full);
+            // Resolve symlink target mtime/length when symlinked so updating target invalidates cache
+            var resolved = fi.ResolveLinkTarget(returnFinalTarget: true) as FileInfo ?? fi;
+            return $"{tool}|{full}|{resolved.Length}|{resolved.LastWriteTimeUtc.Ticks}";
+        }
+        catch
+        {
+            return $"{tool}|{exePath}";
+        }
+    }
+
+    private static (bool Ok, string VersionLine, string? Error) ProbeToolVersionSync(ManagedMediaTool tool, string exePath)
+    {
+        string[] args = tool is ManagedMediaTool.Ffmpeg or ManagedMediaTool.Ffprobe ? ["-version"] : ["--version"];
+        try
+        {
+            var psi = new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+
+            using var p = new Process { StartInfo = psi };
+            p.Start();
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(3500))
+            {
+                Tools.Kill(p);
+                return (false, "", $"{DisplayName(tool)} version check timed out.");
+            }
+            var outText = outTask.GetAwaiter().GetResult();
+            var errText = errTask.GetAwaiter().GetResult();
+            if (p.ExitCode != 0)
+            {
+                var detail = FirstLine(errText) is { Length: > 0 } e ? e : $"exit code {p.ExitCode}";
+                return (false, "", $"{DisplayName(tool)} failed version check: {detail}");
+            }
+            var first = FirstLine(outText);
+            if (string.IsNullOrWhiteSpace(first)) first = FirstLine(errText);
+            if (string.IsNullOrWhiteSpace(first))
+                return (false, "", $"{DisplayName(tool)} produced no version output.");
+            return (true, first.Length > 96 ? first[..96] + "…" : first, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, "", $"{DisplayName(tool)} failed to execute: {ex.Message}");
+        }
     }
 
     /// <summary>
     /// Searches ONLY explicit trusted absolute system/user-tool directories (never CWD, ".", or /tmp;
     /// and never user-writable home directories when running with elevated root privileges).
+    /// Returns the first runtime-verified system candidate (or first found if none pass runtime validation).
     /// </summary>
     public string? FindSystemExecutable(ManagedMediaTool tool)
     {
+        string? firstFound = null;
+        foreach (var cand in EnumerateSystemExecutables(tool))
+        {
+            firstFound ??= cand;
+            if (IsExecutableRuntimeValidCached(tool, cand))
+                return cand;
+        }
+        return firstFound;
+    }
+
+    /// <summary>
+    /// Enumerates ALL matching executables across all trusted system directories in priority order,
+    /// enforcing paired FFmpeg + FFprobe sibling rules so binaries from different directories are never mixed.
+    /// </summary>
+    public IReadOnlyList<string> EnumerateSystemExecutables(ManagedMediaTool tool)
+    {
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var dirs = GetTrustedSystemSearchDirectories();
         var names = SystemCandidateExecutableNames(tool);
 
@@ -397,13 +501,14 @@ public sealed class ManagedToolRegistry
                                 continue;
                         }
 
-                        return fullCandidate;
+                        if (seen.Add(fullCandidate))
+                            found.Add(fullCandidate);
                     }
                 }
                 catch { }
             }
         }
-        return null;
+        return found;
     }
 
     public IReadOnlyList<string> GetTrustedSystemSearchDirectories()
@@ -528,10 +633,17 @@ public sealed class ManagedToolRegistry
         if (mode == DependencyResolutionMode.PrivateOnly)
             return privRes;
 
-        var sysPath = FindSystemExecutable(tool);
-        var sysRes = sysPath != null
-            ? await ValidateSingleCandidateAsync(tool, sysPath, sysPath, ToolInstallSource.System, Path.GetDirectoryName(sysPath) ?? "", hasRollback, token)
-            : null;
+        ManagedToolResolution? sysRes = null;
+        foreach (var sysCand in EnumerateSystemExecutables(tool))
+        {
+            var probe = await ValidateSingleCandidateAsync(tool, sysCand, sysCand, ToolInstallSource.System, Path.GetDirectoryName(sysCand) ?? "", hasRollback, token);
+            if (probe.Status == ManagedToolStatus.Installed)
+            {
+                sysRes = probe;
+                break;
+            }
+            sysRes ??= probe;
+        }
 
         if (mode == DependencyResolutionMode.SystemPreferred)
         {
@@ -635,6 +747,7 @@ public sealed class ManagedToolRegistry
         }
 
         var (ok, verLine, err) = await ProbeToolVersionAsync(tool, exePath, token);
+        runtimeProbeCache[BuildRuntimeProbeCacheKey(tool, exePath)] = (ok, verLine, err);
         var sha = FfmpegInstallationService.ComputeFileSha256(exePath);
         if (!ok)
         {

@@ -106,13 +106,15 @@
 
         <!-- Action Buttons (Wrapping cleanly across all window sizes) -->
         <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
-          <Button Classes="primary" Content="Compare Private vs System" Command="{Binding ComparePrivateAndSystemCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Classes="primary" Content="Detect Best Build" Command="{Binding DetectBestCompatibleBuildCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Auto-Search &amp; Test Best" Command="{Binding AutoSearchBestBuildCommand}" IsEnabled="{Binding IsIdle}" />
+          <Button Content="Update to Recommended" Command="{Binding UpdateToRecommendedCommand}" IsEnabled="{Binding CanUpdateToRecommended}" />
+          <Button Content="Install / Activate Selected" Command="{Binding InstallSelectedBuildCommand}" IsEnabled="{Binding CanInstallSelected}" />
+          <Button Content="Download &amp; Test Selected" Command="{Binding DownloadAndTestSelectedCommand}" IsEnabled="{Binding CanTestSelected}" />
+          <Button Content="Compare Private vs System" Command="{Binding ComparePrivateAndSystemCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Use System FFmpeg" Command="{Binding SwitchToSystemFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Use Private FFmpeg" Command="{Binding SwitchToPrivateFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Install / Update System FFmpeg" Command="{Binding InstallOrUpdateSystemFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
-          <Button Content="Install Private FFmpeg" Command="{Binding InstallCompatibleFfmpegCommand}" IsEnabled="{Binding IsIdle}" />
-          <Button Content="Detect Best Build" Command="{Binding DetectBestCompatibleBuildCommand}" IsEnabled="{Binding IsIdle}" />
-          <Button Content="Download &amp; Test" Command="{Binding DownloadAndTestSelectedCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Test Current Installation" Command="{Binding TestCurrentInstallationCommand}" IsEnabled="{Binding IsIdle}" />
           <Button Content="Import Custom FFmpeg Folder" Click="SelectCustomFfmpeg_Click" IsEnabled="{Binding IsIdle}" />
           <Button Content="Restore Previous Version" Command="{Binding RestorePreviousVersionCommand}" IsEnabled="{Binding CanRestorePrevious}" />
@@ -121,22 +123,25 @@
           <Button Classes="danger" Content="Cancel" Command="{Binding CancelOperationCommand}" IsVisible="{Binding IsBusy}" />
         </WrapPanel>
 
+        <!-- Provider diagnostics notice (network/rate-limit/cache fallback) -->
+        <Border Classes="warning" IsVisible="{Binding HasProviderDiagnostics}">
+          <TextBlock Foreground="{DynamicResource WarningFgBrush}" FontSize="12" TextWrapping="Wrap"
+                     Text="{Binding ProviderDiagnosticsSummary}" />
+        </Border>
+
         <ProgressBar Value="{Binding OperationProgress}" Maximum="100" Height="6" IsVisible="{Binding IsBusy}" />
         <TextBlock Classes="muted" Text="{Binding StatusMessage}" TextWrapping="Wrap" />
+        <TextBlock Classes="muted" FontSize="11.5" Text="{Binding AutoSearchPlanSummary}" IsVisible="{Binding AutoSearchPlanSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" TextWrapping="Wrap" />
 
-        <!-- Discovered Trusted Candidates (Responsive stacked row layout — zero overlapping columns) -->
+        <!-- Discovered FFmpeg Candidates (System, Private, Custom & ffmpeg.org Listed Sources) -->
         <StackPanel Spacing="6" IsVisible="{Binding Candidates.Count}">
-          <TextBlock Classes="label" Text="Trusted Private Candidates (Official ffmpeg.org Sources)" />
-          <ListBox ItemsSource="{Binding Candidates}" SelectedItem="{Binding SelectedCandidate}" MaxHeight="200">
+          <TextBlock Classes="label" Text="Discovered FFmpeg Candidates (System, Private, Custom &amp; ffmpeg.org Listed Providers)" />
+          <ListBox ItemsSource="{Binding Candidates}" SelectedItem="{Binding SelectedCandidate}" MaxHeight="240">
             <ListBox.ItemTemplate>
               <DataTemplate>
                 <StackPanel Spacing="2" Margin="4,4">
-                  <WrapPanel Orientation="Horizontal" ItemSpacing="10" LineSpacing="2">
-                    <TextBlock FontWeight="SemiBold" Text="{Binding Provider}" />
-                    <TextBlock Text="{Binding Version}" />
-                    <TextBlock FontWeight="SemiBold" Text="{Binding Confidence}" />
-                    <TextBlock Classes="muted" FontSize="11.5" Text="{Binding IntegrityLabel}" />
-                  </WrapPanel>
+                  <TextBlock FontWeight="SemiBold" Text="{Binding CandidateHeaderDisplay}" TextWrapping="Wrap" />
+                  <TextBlock Classes="muted" FontSize="11.5" Text="{Binding CandidateMetaDisplay}" TextWrapping="Wrap" />
                   <TextBlock Classes="muted" FontSize="11.5" Text="{Binding RecommendationNote}" TextWrapping="Wrap" />
                 </StackPanel>
               </DataTemplate>

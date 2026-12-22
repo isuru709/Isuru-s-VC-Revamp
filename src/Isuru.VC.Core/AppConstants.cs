@@ -13,7 +13,7 @@ public static class AppConstants
     public const string WebsiteUrl = "https://isuruhub.us";
     public const string FfmpegOfficialDownloadPage = "https://ffmpeg.org/download.html";
     public const string MpvOfficialInstallationPage = "https://mpv.io/installation/";
-    public const int EncoderPresetSchemaVersion = 2;
+    public const int EncoderPresetSchemaVersion = 3;
 
     public static string DefaultAppDataDirectory()
     {

@@ -238,15 +238,24 @@ public sealed class FfmpegInstallationService
             cachePath: Path.Combine(Path.GetTempPath(), $"isuru-vc-cmp-sys-{sys.FfmpegSha256[..Math.Min(8, sys.FfmpegSha256.Length)]}.json"))
             .DetectAllAsync(forceRefresh: false, token: token);
 
-        var privGpu = privCaps.Capabilities.Where(c => c.Family != "cpu" && c.IsUsable).Select(c => c.EncoderId).Distinct(StringComparer.Ordinal).ToList();
-        var sysGpu = sysCaps.Capabilities.Where(c => c.Family != "cpu" && c.IsUsable).Select(c => c.EncoderId).Distinct(StringComparer.Ordinal).ToList();
+        var privDevTuples = ExtractHardwareDeviceTuples(privCaps.Capabilities);
+        var sysDevTuples = ExtractHardwareDeviceTuples(sysCaps.Capabilities);
+        var privKeys = privDevTuples.ToDictionary(d => d.TupleKey, d => d, StringComparer.Ordinal);
+        var sysKeys = sysDevTuples.ToDictionary(d => d.TupleKey, d => d, StringComparer.Ordinal);
+
+        var onlyInSys = sysKeys.Keys.Except(privKeys.Keys, StringComparer.Ordinal).Select(k => sysKeys[k]).ToList();
+        var onlyInPriv = privKeys.Keys.Except(sysKeys.Keys, StringComparer.Ordinal).Select(k => privKeys[k]).ToList();
+        bool hasTradeoff = onlyInSys.Count > 0 && onlyInPriv.Count > 0;
 
         FfmpegInstallation winner;
         string note;
-        if (sysGpu.Count > privGpu.Count)
+        if (sysDevTuples.Count > privDevTuples.Count)
         {
             winner = sys with { VerifiedWorkingEncoders = sysCaps.Capabilities.Where(c => c.IsUsable).Select(c => c.EncoderId).ToArray() };
-            note = $"System FFmpeg {sys.ShortVersion} recommended: {sysGpu.Count} verified GPU encoder(s) ({string.Join(", ", sysGpu)}) vs Private FFmpeg {priv.ShortVersion} ({privGpu.Count} GPU encoder(s)). Both installations are preserved.";
+            var tradeoffText = hasTradeoff
+                ? $" Tradeoff: gains [{string.Join(", ", onlyInSys.Select(d => d.DisplayLabel))}] but private uniquely had [{string.Join(", ", onlyInPriv.Select(d => d.DisplayLabel))}]."
+                : "";
+            note = $"System FFmpeg {sys.ShortVersion} recommended: {sysDevTuples.Count} verified per-device GPU capability tuple(s) ({string.Join(", ", sysDevTuples.Select(d => d.DisplayLabel))}) vs Private FFmpeg {priv.ShortVersion} ({privDevTuples.Count} tuple(s)).{tradeoffText} Both installations are preserved.";
             if (applyRecommendationInHybridMode &&
                 Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.HybridAutomatic)
             {
@@ -259,7 +268,10 @@ public sealed class FfmpegInstallationService
         else
         {
             winner = priv with { VerifiedWorkingEncoders = privCaps.Capabilities.Where(c => c.IsUsable).Select(c => c.EncoderId).ToArray() };
-            note = $"Private FFmpeg {priv.ShortVersion} recommended: {privGpu.Count} verified GPU encoder(s) vs System FFmpeg {sys.ShortVersion} ({sysGpu.Count} GPU encoder(s)). Both installations are preserved.";
+            var tradeoffText = hasTradeoff
+                ? $" Tradeoff: private has [{string.Join(", ", onlyInPriv.Select(d => d.DisplayLabel))}] while system uniquely has [{string.Join(", ", onlyInSys.Select(d => d.DisplayLabel))}]."
+                : "";
+            note = $"Private FFmpeg {priv.ShortVersion} recommended: {privDevTuples.Count} verified per-device GPU capability tuple(s) vs System FFmpeg {sys.ShortVersion} ({sysDevTuples.Count} tuple(s)).{tradeoffText} Both installations are preserved.";
             if (applyRecommendationInHybridMode &&
                 Isuru.VC.Core.Dependencies.ManagedToolRegistry.Default.ResolutionMode == Isuru.VC.Core.Dependencies.DependencyResolutionMode.HybridAutomatic)
             {
@@ -271,6 +283,24 @@ public sealed class FfmpegInstallationService
         }
 
         return (winner, priv, sys, note);
+    }
+
+    public static List<DeviceEncoderCapabilityKey> ExtractHardwareDeviceTuples(IReadOnlyList<Isuru.VC.Core.Capabilities.EncoderCapability> caps)
+    {
+        var list = new List<DeviceEncoderCapabilityKey>();
+        foreach (var cap in caps.Where(c => c.IsUsable && c.Family != "cpu"))
+        {
+            var devs = cap.UsableDevices is { Count: > 0 }
+                ? cap.UsableDevices
+                : [new Isuru.VC.Core.Capabilities.UsableDeviceOption(cap.DeviceIdentifier ?? "auto", cap.DeviceName, cap.HardwareVendor, cap.Supports8Bit, cap.Supports10Bit, cap.Supports12Bit)];
+            foreach (var d in devs)
+            {
+                if (d.Supports8Bit) list.Add(new DeviceEncoderCapabilityKey(d.DeviceId, d.Vendor, d.DeviceName, cap.EncoderId, 8, cap.PreferredVerifiedProfile, true));
+                if (d.Supports10Bit) list.Add(new DeviceEncoderCapabilityKey(d.DeviceId, d.Vendor, d.DeviceName, cap.EncoderId, 10, cap.PreferredVerifiedProfile, true));
+                if (d.Supports12Bit) list.Add(new DeviceEncoderCapabilityKey(d.DeviceId, d.Vendor, d.DeviceName, cap.EncoderId, 12, cap.PreferredVerifiedProfile, true));
+            }
+        }
+        return list.GroupBy(x => x.TupleKey, StringComparer.Ordinal).Select(g => g.First()).ToList();
     }
 
     /// <summary>
